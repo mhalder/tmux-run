@@ -100,7 +100,7 @@ Use tmux-run instead when the result must outlive the session as a file. A Herdr
 
 - Put the command and its arguments after `--`. tmux-run writes them into a script as a quoted array, so argument boundaries survive and the task's shell does not re-parse them.
 - Shell syntax on the tmux-run command line belongs to the calling shell: a pipe or redirect there applies to tmux-run's own output, not to the task. When the task needs pipes, redirects, or `&&`, wrap it in `bash -lc '...'`. Otherwise prefer direct arguments over nested quoting.
-- When tmux-run starts the tmux server itself, the task inherits the calling shell's working directory and environment. An already running server may not pass exported variables on, so pass the ones the task needs explicitly, as `env NAME=value <command>` or inside `bash -lc '...'`.
+- The task starts in the calling shell's working directory, whatever tmux server it uses: tmux-run passes that directory explicitly instead of leaving tmux to pick one. Environment is separate — an already running server may not pass exported variables on, so pass the ones the task needs explicitly, as `env NAME=value <command>` or inside `bash -lc '...'`.
 - Never print secret values into commands or logs; the log stays on disk. Check a secret's presence only as `<set>` or `<unset>`.
 
 ## Updating

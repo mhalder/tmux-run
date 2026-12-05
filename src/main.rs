@@ -468,6 +468,19 @@ fn start_task(cli: &Cli) -> Result<(), String> {
     Ok(())
 }
 
+/// The tmux arguments that create a task's detached session.
+fn new_session_args(session_name: &str, cwd: &Path, runner: &OsStr) -> Vec<OsString> {
+    vec![
+        OsString::from("new-session"),
+        OsString::from("-d"),
+        OsString::from("-s"),
+        OsString::from(session_name),
+        OsString::from("-c"),
+        cwd.as_os_str().to_os_string(),
+        runner.to_os_string(),
+    ]
+}
+
 /// Write the script and start the tmux session. Splitting this from
 /// `start_task` lets a failure unwind the state directory the caller created.
 fn launch_task(paths: &RuntimePaths, script: &[u8]) -> Result<(), String> {
@@ -482,10 +495,11 @@ fn launch_task(paths: &RuntimePaths, script: &[u8]) -> Result<(), String> {
     runner.extend_from_slice(b" 2>&1");
     let runner = OsString::from_vec(runner);
 
+    let cwd =
+        env::current_dir().map_err(|err| format!("failed to read the current directory: {err}"))?;
+
     let output = Command::new("tmux")
-        .args(["new-session", "-d", "-s"])
-        .arg(&paths.session_name)
-        .arg(&runner)
+        .args(new_session_args(&paths.session_name, &cwd, &runner))
         .output()
         .map_err(|err| format!("failed to start tmux: {err}"))?;
 
@@ -1438,6 +1452,34 @@ fn list_sessions_in(root: &Path, prefix: Option<&OsStr>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_starts_in_the_callers_directory() {
+        // Without `-c` a session takes the directory of whichever client
+        // created the tmux server, so a task started while a server runs
+        // elsewhere executes in an unrelated directory.
+        let args = new_session_args(
+            "demo",
+            Path::new("/tmp/work"),
+            OsStr::new("bash /tmp/run.sh"),
+        );
+        let rendered: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                "new-session",
+                "-d",
+                "-s",
+                "demo",
+                "-c",
+                "/tmp/work",
+                "bash /tmp/run.sh"
+            ]
+        );
+    }
 
     #[test]
     fn parses_expected_cli_shape() {
