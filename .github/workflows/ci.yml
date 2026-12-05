@@ -21,7 +21,7 @@ jobs:
       # The version in Cargo.toml must have a dated CHANGELOG.md section. The
       # release workflow runs the same check against the pushed tag.
       - name: Check version consistency
-        run: sh scripts/check-version.sh
+        run: ./scripts/gate.sh version
 
   fmt:
     name: Format
@@ -34,7 +34,7 @@ jobs:
           toolchain: stable
           components: rustfmt
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: ./scripts/gate.sh fmt
 
   clippy:
     name: Clippy
@@ -48,7 +48,19 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Lint
-        run: cargo clippy --all-targets -- -D warnings
+        run: ./scripts/gate.sh clippy
+
+  doc:
+    name: Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - name: Build docs with warnings denied
+        run: ./scripts/gate.sh doc
 
   test:
     name: Test (${{ matrix.os }})
@@ -70,7 +82,7 @@ jobs:
         run: command -v tmux || brew install tmux
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Test
-        run: cargo test
+        run: ./scripts/gate.sh test
 
   msrv:
     name: MSRV (1.88.0)
@@ -83,28 +95,25 @@ jobs:
           toolchain: 1.88.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Test on MSRV
-        run: cargo test
+        run: ./scripts/gate.sh msrv
 
   audit:
     name: Security audit
     runs-on: ubuntu-latest
-    # Issue creation is NOT enabled: rustsec/audit-check only opens issues on a
-    # `schedule` trigger, and this workflow has none, so `issues: write` is
-    # unnecessary. On push/PR it reports findings through the Check Runs API,
-    # which does require `checks: write`.
-    permissions:
-      contents: read
-      checks: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
-      - name: Audit dependencies
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+      # The same cargo-audit the audit stage runs locally, so a green gate
+      # means a green job; the job fails on any advisory in the lockfile.
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      - name: Audit dependencies
+        run: ./scripts/gate.sh audit
 
   completions:
     name: Completions
@@ -113,9 +122,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install zsh and fish
         run: sudo apt-get update && sudo apt-get install -y zsh fish
-      - name: Check bash completion syntax
-        run: bash -n completions/tmux-run.bash
-      - name: Check zsh completion syntax
-        run: zsh -n completions/_tmux-run
-      - name: Check fish completion syntax
-        run: fish --no-execute completions/tmux-run.fish
+      - name: Check completion syntax
+        run: ./scripts/gate.sh completions
