@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/mhalder/tmux-run/compare/v0.4.0...v0.4.1) - 2026-12-05
+
+### Fixed
+
+- start each task in the calling directory
+
 ## [0.4.0](https://github.com/mhalder/tmux-run/compare/v0.3.1...v0.4.0) - 2026-10-14
 
 ### Changed
