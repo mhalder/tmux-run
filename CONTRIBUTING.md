@@ -1,16 +1,49 @@
 # Contributing
 
-## Development
+## Prerequisites
 
-Build and test with:
+Beyond a stable Rust toolchain, a few tools live outside the repo. Each gate
+stage checks only the tools it needs and names what is missing:
 
-```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo fmt --all
-```
+| Stage | Needs |
+| --- | --- |
+| `version` | `sh` |
+| `fmt`, `clippy`, `doc`, `test` | `cargo` |
+| `msrv` | `cargo`, `rustup`; the gate installs the declared toolchain when it is missing |
+| `audit` | `cargo install cargo-audit` |
+| `completions` | `bash`; `zsh` and `fish` are checked when installed and skipped when not |
 
 The minimum supported Rust version is 1.88, and the crate uses edition 2024.
+
+## The gate
+
+One script runs every gate, in the order that fails fastest. Every gate must
+pass before a commit:
+
+```
+./scripts/gate.sh
+```
+
+CI runs one job per stage, each `./scripts/gate.sh <stage>`. The stages are
+`version`, `fmt`, `clippy`, `doc`, `msrv`, `test`, `audit`, `completions`; no
+argument means `all`, which runs them in that order. Each stage checks only
+its own prerequisites and refuses a missing tool with exit 2 before running
+anything; `all` checks every tool before any stage runs.
+
+| Step | What it catches |
+| --- | --- |
+| `scripts/check-version.sh` | a `Cargo.toml` version with no dated `CHANGELOG.md` section |
+| `cargo fmt --check` | formatting |
+| `cargo clippy --all-targets -D warnings` | a lint warning |
+| `cargo doc --no-deps`, rustdoc warnings denied | a dangling doc link, which no other gate builds |
+| `cargo test` on the declared `rust-version` | a dependency or language feature newer than the MSRV |
+| `cargo test` | everything below |
+| `cargo audit` | a RustSec advisory in the committed `Cargo.lock` |
+| `bash -n`, `zsh -n`, `fish --no-execute` | a completion script that no longer parses |
+
+Every cargo build runs with `--locked`, so a manifest change the committed
+`Cargo.lock` does not match fails the gate instead of being resolved quietly
+mid-run.
 
 ## Policy
 
