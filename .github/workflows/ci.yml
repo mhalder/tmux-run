@@ -85,10 +85,10 @@ jobs:
         run: ./scripts/gate.sh test
 
   msrv:
-    # The name is the context the main ruleset requires, so it keeps the
-    # version it was registered with; changing it means updating the ruleset
-    # in the same breath, or the pull request is blocked forever.
-    name: MSRV (1.88.0)
+    # `MSRV` is the context the main ruleset requires. Renaming this job means
+    # updating the ruleset in the same breath, or the pull request is blocked
+    # forever with every check green.
+    name: MSRV
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
