@@ -89,7 +89,7 @@ The hook comes after the marker, so `wait` returns as soon as the command ends, 
 The hook runs in the task's tmux session, whose environment is the tmux server's rather than the shell that started the task. Expand what it needs when you start the task instead of relying on your shell's variables being set when it runs: double-quote the hook so your shell expands its own variables now, escape the `TMUX_RUN_*` ones so the hook expands them later, and use absolute paths:
 
 ```sh
-tmux-run build --on-exit "$HOME/bin/notify '$PWD' \$TMUX_RUN_STATUS" -- cargo test
+tmux-run build --on-exit "$HOME/bin/notify $(printf %q "$PWD") \$TMUX_RUN_STATUS" -- cargo test
 ```
 
 ## List and show

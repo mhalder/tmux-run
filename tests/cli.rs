@@ -564,6 +564,202 @@ fn failed_start_leaves_no_state_behind() {
 }
 
 #[test]
+fn hook_redirect_failure_preserves_glued_marker_and_wait_status() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _tmux_guard = TMUX_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(state_dir) = prepare_state_dir() else {
+        return;
+    };
+    let socket_dir = prepare_socket_dir();
+    let bin = env!("CARGO_BIN_EXE_tmux-run");
+    let release = state_dir.join("release");
+    let task = format!(
+        "while [ ! -e '{}' ]; do sleep 0.05; done; printf work; exit 7",
+        release.display()
+    );
+
+    let start = Command::new(bin)
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("TMUX_TMPDIR", &socket_dir)
+        .args([
+            "cli-e2e-hook-redirect",
+            "--on-exit",
+            "echo hook",
+            "--",
+            "bash",
+            "-c",
+        ])
+        .arg(&task)
+        .output()
+        .expect("failed to run tmux-run");
+    assert!(start.status.success());
+    let session = session_name_from(&start.stdout);
+    let session_dir = state_dir.join("tmux-run").join(&session);
+    std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o555))
+        .expect("failed to forbid hook log creation");
+    std::fs::write(&release, b"").expect("failed to release task");
+
+    let wait = Command::new(bin)
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("TMUX_TMPDIR", &socket_dir)
+        .args(["wait", &session, "--timeout", "30"])
+        .output()
+        .expect("failed to run tmux-run wait");
+    let log = std::fs::read_to_string(session_dir.join("output.log")).unwrap();
+
+    std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = Command::new("tmux")
+        .env("TMUX_TMPDIR", &socket_dir)
+        .args(["kill-session", "-t", &session])
+        .output();
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let _ = std::fs::remove_dir_all(&socket_dir);
+
+    assert_eq!(
+        wait.status.code(),
+        Some(7),
+        "wait stderr: {}",
+        String::from_utf8_lossy(&wait.stderr)
+    );
+    assert_eq!(log, "work__DONE__:7\n");
+}
+
+#[test]
+fn clean_preserves_state_while_hook_keeps_session_alive() {
+    let _tmux_guard = TMUX_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(state_dir) = prepare_state_dir() else {
+        return;
+    };
+    let socket_dir = prepare_socket_dir();
+    let bin = env!("CARGO_BIN_EXE_tmux-run");
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .env("XDG_STATE_HOME", &state_dir)
+            .env("TMUX_TMPDIR", &socket_dir)
+            .args(args)
+            .output()
+            .expect("failed to run tmux-run")
+    };
+
+    let start = run(&["cli-e2e-live-hook", "--on-exit", "sleep 30", "--", "true"]);
+    assert!(start.status.success());
+    let session = session_name_from(&start.stdout);
+    assert_eq!(
+        run(&["wait", &session, "--timeout", "30"]).status.code(),
+        Some(0)
+    );
+    let session_dir = state_dir.join("tmux-run").join(&session);
+    let alive = Command::new("tmux")
+        .env("TMUX_TMPDIR", &socket_dir)
+        .args(["has-session", "-t", &format!("={session}")])
+        .status()
+        .expect("failed to check tmux session")
+        .success();
+
+    let dry = run(&["clean", "--dry-run"]);
+    let clean = run(&["clean"]);
+    let exists = session_dir.exists();
+    let _ = Command::new("tmux")
+        .env("TMUX_TMPDIR", &socket_dir)
+        .args(["kill-session", "-t", &session])
+        .output();
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let _ = std::fs::remove_dir_all(&socket_dir);
+
+    assert!(alive, "the hook should keep the tmux session alive");
+    assert!(!String::from_utf8_lossy(&dry.stdout).contains("would remove"));
+    assert!(clean.status.success());
+    assert!(exists, "clean removed a live hook's state");
+}
+
+#[test]
+fn readme_hook_example_handles_an_apostrophe_in_the_working_directory() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let _tmux_guard = TMUX_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(state_dir) = prepare_state_dir() else {
+        return;
+    };
+    let socket_dir = prepare_socket_dir();
+    let home = state_dir.join("home");
+    let bin_dir = home.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let work = state_dir.join("it's working");
+    std::fs::create_dir_all(&work).unwrap();
+    let notice = home.join("notice");
+    let notify = bin_dir.join("notify");
+    std::fs::write(
+        &notify,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$1\" \"$2\" > '{}'\n",
+            notice.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&notify, std::fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(env!("CARGO_BIN_EXE_tmux-run"), bin_dir.join("tmux-run")).unwrap();
+
+    let readme = include_str!("../README.md");
+    let example = readme
+        .split("and use absolute paths:\n\n```sh\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n```").next())
+        .expect("README hook example not found")
+        .replace(" -- cargo test", " -- true");
+    let path = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap());
+    let start = Command::new("bash")
+        .arg("-c")
+        .arg(example)
+        .current_dir(&work)
+        .env("HOME", &home)
+        .env("PATH", &path)
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("TMUX_TMPDIR", &socket_dir)
+        .output()
+        .expect("failed to run README example");
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let session = session_name_from(&start.stdout);
+    let wait = Command::new(env!("CARGO_BIN_EXE_tmux-run"))
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("TMUX_TMPDIR", &socket_dir)
+        .args(["wait", &session, "--timeout", "30"])
+        .output()
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let written = loop {
+        if let Ok(text) = std::fs::read_to_string(&notice) {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the README hook never ran"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let _ = Command::new("tmux")
+        .env("TMUX_TMPDIR", &socket_dir)
+        .args(["kill-session", "-t", &session])
+        .output();
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let _ = std::fs::remove_dir_all(&socket_dir);
+
+    assert_eq!(wait.status.code(), Some(0));
+    assert_eq!(written, format!("{}\n0\n", work.display()));
+}
+
+#[test]
 fn unique_suffix_is_unique_across_threads() {
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
