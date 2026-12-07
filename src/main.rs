@@ -371,7 +371,8 @@ fn clean_in(root: &Path, cli: &CleanCli, now: SystemTime) -> Result<i32, String>
         let dir = root.join(&name);
         let log = dir.join("output.log");
         let state = session_state(&log, || session_exists(&name))?;
-        if state == SessionState::Running {
+        // A marker can precede the hook that keeps the tmux session alive.
+        if state == SessionState::Running || session_exists(&name) {
             continue;
         }
         if let Some(older_than) = cli.older_than
@@ -385,15 +386,22 @@ fn clean_in(root: &Path, cli: &CleanCli, now: SystemTime) -> Result<i32, String>
             continue;
         }
 
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => println!("removed {name} ({})", state.human()),
-            // Something else removed it first; the goal is met.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("failed to remove {}: {err}", dir.display())),
+        if remove_finished_state(&dir)? {
+            println!("removed {name} ({})", state.human());
         }
     }
 
     Ok(0)
+}
+
+/// Remove a finished task's directory. `Ok(false)` means another process
+/// removed it first, which already satisfies clean's goal.
+fn remove_finished_state(dir: &Path) -> Result<bool, String> {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("failed to remove {}: {err}", dir.display())),
+    }
 }
 
 fn run_rm(cli: &RmCli) -> Result<i32, String> {
@@ -580,7 +588,7 @@ fn remove_state_dir(paths: &RuntimePaths) {
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, String> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
     let first = args
         .next()
         .ok_or_else(|| "missing command".to_string())?
@@ -592,6 +600,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, Str
     }
     if first == "--version" || first == "-V" {
         return Ok(CliAction::Version);
+    }
+    if matches!(first.as_str(), "wait" | "list" | "show" | "clean" | "rm")
+        && args
+            .peek()
+            .is_some_and(|arg| arg.as_os_str() == OsStr::new("--on-exit"))
+    {
+        return parse_run(first, args);
     }
     if first == "wait" {
         return parse_wait_subcommand(args);
@@ -1283,11 +1298,12 @@ fn render_script(command: &[OsString], hook: Option<&Hook>) -> Vec<u8> {
     script
         .extend_from_slice(b" )\n\"${cmd[@]}\"\nstatus=$?\nprintf '__DONE__:%s\\n' \"$status\"\n");
     if let Some(hook) = hook {
+        script.extend_from_slice(b"exec >/dev/null 2>&1\n");
         script.extend_from_slice(b"TMUX_RUN_STATUS=\"$status\" TMUX_RUN_SESSION=");
         script.extend_from_slice(&quote_bytes(hook.session.as_bytes()));
         script.extend_from_slice(b" TMUX_RUN_LOG=");
         script.extend_from_slice(&quote_bytes(hook.log.as_os_str().as_bytes()));
-        script.extend_from_slice(b" bash -c ");
+        script.extend_from_slice(b" bash -c -- ");
         script.extend_from_slice(&quote_bytes(hook.command.as_bytes()));
         script.extend_from_slice(b" </dev/null >");
         script.extend_from_slice(&quote_bytes(hook.hook_log.as_os_str().as_bytes()));
@@ -1790,6 +1806,26 @@ mod tests {
         assert_eq!(code, Some(0));
         assert_eq!(output, "__DONE__:0\n");
         assert_eq!(hook_output.as_deref(), Some("hook-failed\n"));
+    }
+
+    #[test]
+    fn a_hook_starting_with_dash_is_a_shell_command() {
+        let (code, output, hook_output) =
+            run_rendered(&["true"], Some("-c() { printf 'hook-ok\\n'; }; -c"));
+
+        assert_eq!(code, Some(0));
+        assert_eq!(output, "__DONE__:0\n");
+        assert_eq!(hook_output.as_deref(), Some("hook-ok\n"));
+    }
+
+    #[test]
+    fn keeps_reserved_task_names_with_an_on_exit_hook() {
+        for name in ["wait", "list", "show", "clean", "rm"] {
+            let cli = run_args(&[name, "--on-exit", "echo done", "--", "true"]).unwrap();
+            assert_eq!(cli.task_name, name);
+            assert_eq!(cli.on_exit, Some(OsString::from("echo done")));
+            assert_eq!(cli.command, vec![OsString::from("true")]);
+        }
     }
 
     #[test]
@@ -2618,6 +2654,26 @@ mod tests {
 
         // Removing again is a no-op, not an error.
         assert_eq!(clean_in(&root, &real, SystemTime::now()).unwrap(), 0);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn removing_finished_state_distinguishes_missing_from_other_errors() {
+        let root = test_dir("clean-remove");
+        let dir = root.join("done_1-1");
+
+        assert!(!remove_finished_state(&dir).unwrap());
+
+        fs::create_dir_all(&dir).unwrap();
+        assert!(remove_finished_state(&dir).unwrap());
+        assert!(!dir.exists());
+
+        let not_a_dir = root.join("not-a-dir");
+        fs::write(&not_a_dir, "x").unwrap();
+        let error = remove_finished_state(&not_a_dir).unwrap_err();
+        assert!(error.contains("failed to remove"));
+        assert!(not_a_dir.exists());
 
         fs::remove_dir_all(root).unwrap();
     }
