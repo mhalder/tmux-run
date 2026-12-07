@@ -199,6 +199,87 @@ fn wait_reports_recorded_exit_status() {
 }
 
 #[test]
+fn on_exit_runs_once_the_task_is_done() {
+    let _tmux_guard = TMUX_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(state_dir) = prepare_state_dir() else {
+        return;
+    };
+    let socket_dir = prepare_socket_dir();
+    let bin = env!("CARGO_BIN_EXE_tmux-run");
+    let notice = state_dir.join("notice");
+    let hook = format!(
+        "printf '%s %s' \"$TMUX_RUN_STATUS\" \"$TMUX_RUN_SESSION\" > '{}'",
+        notice.display()
+    );
+
+    let start = Command::new(bin)
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("TMUX_TMPDIR", &socket_dir)
+        .args([
+            "cli-e2e-hook",
+            "--on-exit",
+            &hook,
+            "--",
+            "bash",
+            "-c",
+            "exit 5",
+        ])
+        .output()
+        .expect("failed to run tmux-run");
+    assert!(
+        start.status.success(),
+        "tmux-run start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let session = session_name_from(&start.stdout);
+    let start_stdout = String::from_utf8_lossy(&start.stdout);
+    let hook_log = state_dir.join("tmux-run").join(&session).join("hook.log");
+    assert!(
+        start_stdout.contains(&format!("hook log: '{}'", hook_log.display())),
+        "start names the hook log: {start_stdout}"
+    );
+
+    let wait = Command::new(bin)
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("TMUX_TMPDIR", &socket_dir)
+        .args(["wait", &session, "--timeout", "30"])
+        .output()
+        .expect("failed to run tmux-run wait");
+    assert_eq!(
+        wait.status.code(),
+        Some(5),
+        "wait still reports the task's status{}",
+        wait_failure_diagnostics(&start, &state_dir, &socket_dir)
+    );
+
+    // The hook runs after the marker, so it may land a moment after wait returns.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let written = loop {
+        if let Ok(text) = std::fs::read_to_string(&notice)
+            && !text.is_empty()
+        {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the hook never ran; state: {}",
+            dir_contents(&state_dir)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(written, format!("5 {session}"));
+
+    let _ = Command::new("tmux")
+        .env("TMUX_TMPDIR", &socket_dir)
+        .args(["kill-session", "-t", &session])
+        .output();
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let _ = std::fs::remove_dir_all(&socket_dir);
+}
+
+#[test]
 fn wait_reports_status_when_output_lacks_trailing_newline() {
     let _tmux_guard = TMUX_LOCK
         .lock()
