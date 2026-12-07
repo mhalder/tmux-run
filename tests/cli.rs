@@ -693,6 +693,10 @@ fn readme_hook_example_handles_an_apostrophe_in_the_working_directory() {
     std::fs::create_dir_all(&bin_dir).unwrap();
     let work = state_dir.join("it's working");
     std::fs::create_dir_all(&work).unwrap();
+    // The shell reports the resolved working directory, so compare against the
+    // resolved path: on macOS the temp dir is under /var, a symlink to
+    // /private/var, and a symlinked $TMPDIR has the same effect.
+    let work = work.canonicalize().unwrap();
     let notice = home.join("notice");
     let notify = bin_dir.join("notify");
     std::fs::write(
