@@ -10,6 +10,7 @@
 - Writes combined stdout and stderr to a log file.
 - Appends a `__DONE__:<status>` completion marker when the command exits.
 - Starting returns immediately; `tmux-run wait` blocks on the same session later and exits with the recorded status.
+- `--on-exit` runs a command of your own once the task is done, so a caller can be told instead of waiting.
 
 It optimizes for predictable behaviour rather than session management.
 
@@ -33,7 +34,7 @@ Prebuilt binaries are published on [GitHub Releases](https://github.com/mhalder/
 ## Usage
 
 ```text
-tmux-run <task-name> -- <command> [args...]
+tmux-run <task-name> [--on-exit <shell-command>] -- <command> [args...]
 tmux-run wait <session-name> [--timeout <seconds>]
 tmux-run list [--json]
 tmux-run show <session-name> [--lines N] [--json]
@@ -66,6 +67,30 @@ tmux-run wait build_1234-5678 --timeout 600
 | 124 | `wait` timed out |
 
 When `wait` finds the marker it exits with the command's recorded exit status rather than one of the codes above.
+
+## Run a command when it finishes
+
+`wait` blocks its caller. To be told instead, give the task a hook:
+
+```sh
+tmux-run build --on-exit 'notify-send "build exited $TMUX_RUN_STATUS"' -- cargo test
+```
+
+Once the command exits and the marker is written, the hook runs under `bash -c` with:
+
+| Variable | Value |
+| --- | --- |
+| `TMUX_RUN_STATUS` | the command's exit status, as in the marker |
+| `TMUX_RUN_SESSION` | the session name |
+| `TMUX_RUN_LOG` | the path of `output.log` |
+
+The hook comes after the marker, so `wait` returns as soon as the command ends, and a slow or failing hook neither delays it nor changes the recorded status. Its stdin is `/dev/null`, and its stdout and stderr go to `hook.log` beside `output.log`, so the marker stays the log's last line. A task takes at most one hook.
+
+The hook runs in the task's tmux session, whose environment is the tmux server's rather than the shell that started the task. Expand what it needs when you start the task instead of relying on your shell's variables being set when it runs: double-quote the hook so your shell expands its own variables now, escape the `TMUX_RUN_*` ones so the hook expands them later, and use absolute paths:
+
+```sh
+tmux-run build --on-exit "$HOME/bin/notify '$PWD' \$TMUX_RUN_STATUS" -- cargo test
+```
 
 ## List and show
 
@@ -120,11 +145,12 @@ wait: tmux-run wait '<session-name>'
 completion marker: __DONE__:<status>
 attach: tmux attach -t '<session-name>'
 follow log: tail -f '<log-path>'
+hook log: '<hook-log-path>'          (only with --on-exit)
 ```
 
 The marker is appended to the log when the command exits, with the command's exit status.
 
-The task name is normalized for tmux (every character outside ASCII letters, digits, `-`, and `_` becomes `_`) and combined with the process id and a timestamp to make the session name unique. State lives in `tmux-run/<session>/` under `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory, holding `run.sh` and `output.log`. The command and its arguments are written into `run.sh` with argument boundaries preserved, rather than interpolated directly into the tmux command line. Nothing is removed until `tmux-run clean` or `tmux-run rm` deletes it.
+The task name is normalized for tmux (every character outside ASCII letters, digits, `-`, and `_` becomes `_`) and combined with the process id and a timestamp to make the session name unique. State lives in `tmux-run/<session>/` under `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory, holding `run.sh` and `output.log`, and `hook.log` for a task with a hook. The command and its arguments are written into `run.sh` with argument boundaries preserved, rather than interpolated directly into the tmux command line. Nothing is removed until `tmux-run clean` or `tmux-run rm` deletes it.
 
 ## Agent skill
 

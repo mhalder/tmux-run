@@ -1,6 +1,6 @@
 ---
 name: tmux-run
-description: Run long-running, interactive, streaming, or uncertain-duration shell commands in detached tmux sessions with the tmux-run helper, which logs combined output to a file, appends an exit-status marker, and waits for that marker on request. Use when a command should keep running outside the tool call, when waiting on it directly could time out or block, or when its exit status must outlive the session as a file.
+description: Run long-running, interactive, streaming, or uncertain-duration shell commands in detached tmux sessions with the tmux-run helper, which logs combined output to a file, appends an exit-status marker, and waits for that marker on request or runs a notify hook once it lands. Use when a command should keep running outside the tool call, when waiting on it directly could time out or block, or when its exit status must outlive the session as a file.
 ---
 
 # tmux-run
@@ -38,7 +38,7 @@ Report the session name, log path, and `tmux-run wait` command to the user when 
 
 - The session name is the task name with every character other than ASCII letters, digits, `-`, and `_` replaced by `_`, followed by the process id and a timestamp, so every run gets a new session. Use the printed name; never reconstruct it.
 - The log is `output.log` in a `<session-name>` directory under `tmux-run/` in `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory, next to the generated `run.sh`. Nothing is deleted until you remove it with `tmux-run clean` or `tmux-run rm`.
-- A usage error (no task name, no `--`, or nothing after it; no session name, a session name that is not one tmux-run printed, or a bad `--timeout`) prints `error: ...` and exits 2 without starting or waiting on anything.
+- A usage error (no task name, no `--`, or nothing after it; `--on-exit` without a command or given twice; no session name, a session name that is not one tmux-run printed, or a bad `--timeout`) prints `error: ...` and exits 2 without starting or waiting on anything.
 
 ## Monitor and finish
 
@@ -57,6 +57,14 @@ tmux-run wait <session-name> --timeout 600
 ```
 
 `tmux-run wait` returns as soon as the marker lands and exits with the recorded status. `--timeout` bounds the wait and exits `124`; a session that ended without a marker exits `3`. Always pass an explicit `--timeout`. Never run `tail -f` on the log from a tool call; it does not return.
+
+`wait` holds your turn for as long as the task runs. When the task may outlast one tool call, have it tell you instead: start it with a hook, then end your turn and let the hook's notice resume you.
+
+```sh
+tmux-run build --on-exit "<notify-command> build \$TMUX_RUN_STATUS" -- cargo test
+```
+
+The hook runs under `bash -c` once the marker is written, with `TMUX_RUN_STATUS`, `TMUX_RUN_SESSION` and `TMUX_RUN_LOG` set; its output goes to `hook.log` beside the log, and it cannot change the recorded status. It runs in the tmux server's environment, not your shell's, so double-quote the hook to expand your own variables and paths now, and escape the `TMUX_RUN_*` ones so the hook expands them. Point it at whatever reaches you without a poll — your harness's event inbox, a desktop notification. Never wait by sleeping and re-reading the log or `show` in a loop: each round costs a turn and its output, and a `wait` that timed out and is run again is the same loop.
 
 To inventory tasks and their states, use:
 

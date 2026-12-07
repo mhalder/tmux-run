@@ -18,7 +18,7 @@ const COMPLETION_BASH: &str = include_str!("../completions/tmux-run.bash");
 const COMPLETION_ZSH: &str = include_str!("../completions/_tmux-run");
 const COMPLETION_FISH: &str = include_str!("../completions/tmux-run.fish");
 
-const HELP: &str = "Usage: tmux-run <task-name> -- <command> [args...]
+const HELP: &str = "Usage: tmux-run <task-name> [--on-exit <shell-command>] -- <command> [args...]
        tmux-run wait <session-name> [--timeout <seconds>]
        tmux-run list [--json]
        tmux-run show <session-name> [--lines <n>] [--json]
@@ -34,6 +34,9 @@ with that status.
 
 Run arguments:
   <task-name>          Name used to build the tmux session name
+  --on-exit <cmd>      Run <cmd> under bash once the marker is written, with
+                       TMUX_RUN_STATUS, TMUX_RUN_SESSION and TMUX_RUN_LOG set;
+                       its output goes to hook.log beside output.log
   --                   Separates tmux-run arguments from the command
   <command> [args...]  Command and arguments to run under bash
 
@@ -75,6 +78,7 @@ Exit status:
 
 Examples:
   tmux-run build -- cargo test
+  tmux-run build --on-exit 'notify-send \"build: $TMUX_RUN_STATUS\"' -- cargo test
   tmux-run wait build_1234-5678 --timeout 600
   tmux-run list
   tmux-run list --json
@@ -105,6 +109,16 @@ enum CliAction {
 struct Cli {
     task_name: String,
     command: Vec<OsString>,
+    on_exit: Option<OsString>,
+}
+
+/// A shell command run once the task's marker is written, and where its
+/// output goes. See `render_script`.
+struct Hook<'a> {
+    command: &'a OsStr,
+    session: &'a str,
+    log: &'a Path,
+    hook_log: &'a Path,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -205,6 +219,7 @@ struct RuntimePaths {
     session_name: String,
     script_path: PathBuf,
     log_path: PathBuf,
+    hook_log_path: PathBuf,
 }
 
 fn main() {
@@ -212,7 +227,9 @@ fn main() {
         Ok(code) => process::exit(code),
         Err(err) => {
             eprintln!("error: {err}");
-            eprintln!("usage: tmux-run <task-name> -- <command> [args...]");
+            eprintln!(
+                "usage: tmux-run <task-name> [--on-exit <shell-command>] -- <command> [args...]"
+            );
             eprintln!("       tmux-run wait <session-name> [--timeout <seconds>]");
             eprintln!("       tmux-run list [--json]");
             eprintln!("       tmux-run show <session-name> [--lines <n>] [--json]");
@@ -448,7 +465,13 @@ fn is_older_than(path: &Path, age: Duration, now: SystemTime) -> bool {
 fn start_task(cli: &Cli) -> Result<(), String> {
     let paths = build_runtime_paths(&cli.task_name)
         .map_err(|err| format!("failed to prepare paths: {err}"))?;
-    let script = render_script(&cli.command);
+    let hook = cli.on_exit.as_deref().map(|command| Hook {
+        command,
+        session: &paths.session_name,
+        log: &paths.log_path,
+        hook_log: &paths.hook_log_path,
+    });
+    let script = render_script(&cli.command, hook.as_ref());
 
     if let Err(err) = launch_task(&paths, &script) {
         remove_state_dir(&paths);
@@ -464,6 +487,9 @@ fn start_task(cli: &Cli) -> Result<(), String> {
         shell_quote(&paths.session_name)
     );
     println!("follow log: tail -f {}", shell_quote_path(&paths.log_path));
+    if hook.is_some() {
+        println!("hook log: {}", shell_quote_path(&paths.hook_log_path));
+    }
 
     Ok(())
 }
@@ -595,7 +621,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, Str
 fn parse_wait_subcommand(mut args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
     // `wait -- <command>` still names a task literally called "wait".
     match args.next() {
-        Some(separator) if separator == "--" => parse_command("wait".to_string(), args),
+        Some(separator) if separator == "--" => parse_command("wait".to_string(), None, args),
         Some(session) => {
             let session_name = session
                 .into_string()
@@ -614,16 +640,29 @@ fn parse_run(
         return Err("task name must not be empty".to_string());
     }
 
-    match args.next() {
-        Some(separator) if separator == "--" => {}
-        _ => return Err("missing `--` before command".to_string()),
+    let mut on_exit = None;
+    loop {
+        match args.next() {
+            Some(separator) if separator == "--" => break,
+            Some(flag) if flag == "--on-exit" => {
+                let hook = args
+                    .next()
+                    .filter(|hook| !hook.is_empty())
+                    .ok_or_else(|| "--on-exit needs a command".to_string())?;
+                if on_exit.replace(hook).is_some() {
+                    return Err("--on-exit given more than once".to_string());
+                }
+            }
+            _ => return Err("missing `--` before command".to_string()),
+        }
     }
 
-    parse_command(task_name, args)
+    parse_command(task_name, on_exit, args)
 }
 
 fn parse_command(
     task_name: String,
+    on_exit: Option<OsString>,
     args: impl Iterator<Item = OsString>,
 ) -> Result<CliAction, String> {
     let command: Vec<OsString> = args.collect();
@@ -631,7 +670,11 @@ fn parse_command(
         return Err("missing command after `--`".to_string());
     }
 
-    Ok(CliAction::Run(Cli { task_name, command }))
+    Ok(CliAction::Run(Cli {
+        task_name,
+        command,
+        on_exit,
+    }))
 }
 
 fn parse_wait(
@@ -684,7 +727,7 @@ fn parse_list(args: impl Iterator<Item = OsString>) -> Result<CliAction, String>
         .is_some_and(|arg| arg.as_os_str() == OsStr::new("--"))
     {
         args.next();
-        return parse_command("list".to_string(), args);
+        return parse_command("list".to_string(), None, args);
     }
 
     let mut json = false;
@@ -706,7 +749,7 @@ fn parse_list(args: impl Iterator<Item = OsString>) -> Result<CliAction, String>
 fn parse_show_subcommand(mut args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
     // `show -- <command>` still names a task literally called "show".
     match args.next() {
-        Some(separator) if separator == "--" => parse_command("show".to_string(), args),
+        Some(separator) if separator == "--" => parse_command("show".to_string(), None, args),
         Some(session) => {
             let session_name = session
                 .into_string()
@@ -769,7 +812,7 @@ fn parse_clean(args: impl Iterator<Item = OsString>) -> Result<CliAction, String
         .is_some_and(|arg| arg.as_os_str() == OsStr::new("--"))
     {
         args.next();
-        return parse_command("clean".to_string(), args);
+        return parse_command("clean".to_string(), None, args);
     }
 
     let mut older_than: Option<Duration> = None;
@@ -809,7 +852,7 @@ fn parse_clean(args: impl Iterator<Item = OsString>) -> Result<CliAction, String
 fn parse_rm_subcommand(mut args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
     // `rm -- <command>` still names a task literally called "rm".
     match args.next() {
-        Some(separator) if separator == "--" => parse_command("rm".to_string(), args),
+        Some(separator) if separator == "--" => parse_command("rm".to_string(), None, args),
         Some(session) => {
             let session_name = session
                 .into_string()
@@ -937,6 +980,7 @@ fn build_runtime_paths_in(root: &Path, task_name: &str) -> io::Result<RuntimePat
         session_name,
         script_path: dir.join("run.sh"),
         log_path: dir.join("output.log"),
+        hook_log_path: dir.join("hook.log"),
     })
 }
 
@@ -1224,16 +1268,32 @@ fn normalize_task_name(task_name: &str) -> String {
     }
 }
 
-fn render_script(command: &[OsString]) -> Vec<u8> {
+/// The task's wrapper: run the command, append the marker, run the hook if
+/// there is one, and exit with the command's status. The hook comes after the
+/// marker, so `wait` returns as soon as the command ends and a slow or failing
+/// hook neither delays it nor changes the status. Its output goes to its own
+/// log, because the marker must stay the last line of `output.log`.
+fn render_script(command: &[OsString], hook: Option<&Hook>) -> Vec<u8> {
     let mut script = Vec::new();
     script.extend_from_slice(b"#!/usr/bin/env bash\nset -uo pipefail\ncmd=(");
     for arg in command {
         script.push(b' ');
         script.extend_from_slice(&quote_bytes(arg.as_os_str().as_bytes()));
     }
-    script.extend_from_slice(
-        b" )\n\"${cmd[@]}\"\nstatus=$?\nprintf '__DONE__:%s\\n' \"$status\"\nexit \"$status\"\n",
-    );
+    script
+        .extend_from_slice(b" )\n\"${cmd[@]}\"\nstatus=$?\nprintf '__DONE__:%s\\n' \"$status\"\n");
+    if let Some(hook) = hook {
+        script.extend_from_slice(b"TMUX_RUN_STATUS=\"$status\" TMUX_RUN_SESSION=");
+        script.extend_from_slice(&quote_bytes(hook.session.as_bytes()));
+        script.extend_from_slice(b" TMUX_RUN_LOG=");
+        script.extend_from_slice(&quote_bytes(hook.log.as_os_str().as_bytes()));
+        script.extend_from_slice(b" bash -c ");
+        script.extend_from_slice(&quote_bytes(hook.command.as_bytes()));
+        script.extend_from_slice(b" </dev/null >");
+        script.extend_from_slice(&quote_bytes(hook.hook_log.as_os_str().as_bytes()));
+        script.extend_from_slice(b" 2>&1\n");
+    }
+    script.extend_from_slice(b"exit \"$status\"\n");
     script
 }
 
@@ -1534,12 +1594,15 @@ mod tests {
 
     #[test]
     fn renders_script_preserving_argument_boundaries() {
-        let script = String::from_utf8(render_script(&[
-            OsString::from("printf"),
-            OsString::from("%s\\n"),
-            OsString::from("hello world"),
-            OsString::from("it's ok"),
-        ]))
+        let script = String::from_utf8(render_script(
+            &[
+                OsString::from("printf"),
+                OsString::from("%s\\n"),
+                OsString::from("hello world"),
+                OsString::from("it's ok"),
+            ],
+            None,
+        ))
         .unwrap();
 
         assert!(script.contains("cmd=( 'printf' '%s\\n' 'hello world' 'it'\\''s ok' )"));
@@ -1548,12 +1611,15 @@ mod tests {
 
     #[test]
     fn renders_script_byte_for_byte_for_non_ascii_and_quotes() {
-        let script = String::from_utf8(render_script(&[
-            OsString::from("printf"),
-            OsString::from("café"),
-            OsString::from(""),
-            OsString::from("a'b"),
-        ]))
+        let script = String::from_utf8(render_script(
+            &[
+                OsString::from("printf"),
+                OsString::from("café"),
+                OsString::from(""),
+                OsString::from("a'b"),
+            ],
+            None,
+        ))
         .unwrap();
 
         assert!(script.contains("'café'"));
@@ -1586,13 +1652,16 @@ mod tests {
         let script_path = dir.join("run.sh");
         fs::write(
             &script_path,
-            render_script(&[
-                OsString::from("bash"),
-                OsString::from("-c"),
-                OsString::from("printf '<%s>\\n' \"$1\"; exit 7"),
-                OsString::from("shim"),
-                OsString::from("hello world"),
-            ]),
+            render_script(
+                &[
+                    OsString::from("bash"),
+                    OsString::from("-c"),
+                    OsString::from("printf '<%s>\\n' \"$1\"; exit 7"),
+                    OsString::from("shim"),
+                    OsString::from("hello world"),
+                ],
+                None,
+            ),
         )
         .unwrap();
 
@@ -1604,6 +1673,133 @@ mod tests {
             "<hello world>\n__DONE__:7\n"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn run_args(args: &[&str]) -> Result<Cli, String> {
+        match parse_args(args.iter().map(OsString::from))? {
+            CliAction::Run(cli) => Ok(cli),
+            other => panic!("expected run action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_on_exit_between_task_name_and_separator() {
+        let cli = run_args(&[
+            "build",
+            "--on-exit",
+            "echo \"$TMUX_RUN_STATUS\"",
+            "--",
+            "cargo",
+        ])
+        .unwrap();
+        assert_eq!(cli.task_name, "build");
+        assert_eq!(
+            cli.on_exit,
+            Some(OsString::from("echo \"$TMUX_RUN_STATUS\""))
+        );
+        assert_eq!(cli.command, vec![OsString::from("cargo")]);
+        assert_eq!(run_args(&["build", "--", "cargo"]).unwrap().on_exit, None);
+    }
+
+    #[test]
+    fn on_exit_after_the_separator_belongs_to_the_command() {
+        let cli = run_args(&["build", "--", "echo", "--on-exit", "x"]).unwrap();
+        assert_eq!(cli.on_exit, None);
+        assert_eq!(
+            cli.command,
+            ["echo", "--on-exit", "x"].map(OsString::from).to_vec()
+        );
+    }
+
+    #[test]
+    fn rejects_a_missing_empty_or_repeated_on_exit() {
+        assert_eq!(
+            run_args(&["build", "--on-exit"]).unwrap_err(),
+            "--on-exit needs a command"
+        );
+        assert_eq!(
+            run_args(&["build", "--on-exit", "", "--", "true"]).unwrap_err(),
+            "--on-exit needs a command"
+        );
+        assert_eq!(
+            run_args(&["build", "--on-exit", "a", "--on-exit", "b", "--", "true"]).unwrap_err(),
+            "--on-exit given more than once"
+        );
+        assert_eq!(
+            run_args(&["build", "--on-exit", "a", "true"]).unwrap_err(),
+            "missing `--` before command"
+        );
+        assert_eq!(
+            run_args(&["build", "--other", "--", "true"]).unwrap_err(),
+            "missing `--` before command"
+        );
+    }
+
+    /// Run a rendered script the way tmux-run does, with stdout and stderr
+    /// in `output.log`, and return (exit code, output.log, hook.log).
+    fn run_rendered(command: &[&str], hook: Option<&str>) -> (Option<i32>, String, Option<String>) {
+        let dir = env::temp_dir().join(format!("tmux-run-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("output.log");
+        let hook_log = dir.join("hook.log");
+        let hook = hook.map(|command| Hook {
+            command: OsStr::new(command),
+            session: "demo_1-2",
+            log: &log,
+            hook_log: &hook_log,
+        });
+        let command: Vec<OsString> = command.iter().map(OsString::from).collect();
+        let script_path = dir.join("run.sh");
+        fs::write(&script_path, render_script(&command, hook.as_ref())).unwrap();
+        let status = Command::new("bash")
+            .arg(&script_path)
+            .stdout(fs::File::create(&log).unwrap())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        let output = fs::read_to_string(&log).unwrap();
+        let hook_output = fs::read_to_string(&hook_log).ok();
+        fs::remove_dir_all(dir).unwrap();
+        (status.code(), output, hook_output)
+    }
+
+    #[test]
+    fn the_hook_runs_after_the_marker_with_the_status_session_and_log() {
+        let (code, output, hook_output) = run_rendered(
+            &["bash", "-c", "echo work; exit 7"],
+            Some(
+                "printf '%s|%s|%s|' \"$TMUX_RUN_STATUS\" \"$TMUX_RUN_SESSION\" \"${TMUX_RUN_LOG##*/}\"; grep -c __DONE__:7 \"$TMUX_RUN_LOG\"; echo to-stderr >&2",
+            ),
+        );
+        assert_eq!(code, Some(7), "the task's status, not the hook's");
+        assert_eq!(
+            output, "work\n__DONE__:7\n",
+            "the marker stays the log's last line"
+        );
+        assert_eq!(
+            hook_output.as_deref(),
+            Some("7|demo_1-2|output.log|1\nto-stderr\n"),
+            "the hook sees the marker already written, and its output goes to hook.log"
+        );
+    }
+
+    #[test]
+    fn a_failing_hook_changes_nothing_and_reads_no_stdin() {
+        let (code, output, hook_output) =
+            run_rendered(&["true"], Some("cat; echo hook-failed; exit 3"));
+        assert_eq!(code, Some(0));
+        assert_eq!(output, "__DONE__:0\n");
+        assert_eq!(hook_output.as_deref(), Some("hook-failed\n"));
+    }
+
+    #[test]
+    fn without_a_hook_the_script_is_unchanged() {
+        let command = [OsString::from("true")];
+        let script = String::from_utf8(render_script(&command, None)).unwrap();
+        assert!(script.ends_with(
+            "\"${cmd[@]}\"\nstatus=$?\nprintf '__DONE__:%s\\n' \"$status\"\nexit \"$status\"\n"
+        ));
+        assert!(!script.contains("TMUX_RUN_"));
     }
 
     #[test]
