@@ -72,7 +72,9 @@ To inventory tasks and their states, use:
 tmux-run list
 ```
 
-It prints one tab-separated line per task: session name, state (`running`, `done <n>`, or `ended`), and log path. `--json` prints the same as JSON objects with the recorded status where available.
+It prints one tab-separated line per task: session name, state (`running`, `done <n>`, or `ended`), log path, and, for a tagged task, its tag. `--json` prints the same as JSON objects with the recorded status where available and a `tag` that is a string or `null`.
+
+A task is tagged when `TMUX_RUN_TAG` is set and non-empty in the environment that starts it (`TMUX_RUN_TAG=<tag> tmux-run <task-name> -- <command>`). tmux-run stores the tag beside the log before the session starts and never interprets it; your harness may set it to find its own tasks. Text output escapes tabs, newlines and other control characters in it.
 
 To read a task's tail and status without blocking or needing the log path, use:
 
@@ -80,7 +82,7 @@ To read a task's tail and status without blocking or needing the log path, use:
 tmux-run show <session-name>
 ```
 
-It prints the session name, its state, the log path, and the last 40 log lines. `--lines N` changes the count; `--json` prints the same as JSON. `show` exits 3 when there is no log for that session name.
+It prints the session name, its state, the log path, a `tag:` line for a tagged task, and the last 40 log lines. `--lines N` changes the count; `--json` prints the same as JSON, with a `tag` that is a string or `null`. `show` exits 3 when there is no log for that session name.
 
 Without waiting, a finished task's last log line is `__DONE__:<status>`, the command's exit status. Until it appears, the command is still running, or its session was killed before the command could exit, in which case no marker is written. Check the session directly:
 

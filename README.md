@@ -92,27 +92,41 @@ The hook runs in the task's tmux session, whose environment is the tmux server's
 tmux-run build --on-exit "$HOME/bin/notify $(printf %q "$PWD") \$TMUX_RUN_STATUS" -- cargo test
 ```
 
+## Tag a task
+
+Set `TMUX_RUN_TAG` to label a task, for example with the id of the session that started it, so that caller can find its own tasks in `list`:
+
+```sh
+TMUX_RUN_TAG=pi:1234 tmux-run build -- cargo test
+```
+
+tmux-run reads the variable only when it starts a task; empty or unset means no tag. It never interprets the value: it stores it verbatim in `tag` beside `output.log` before the tmux session is created, so a running task always has its tag on disk, and `list` and `show` print it.
+
 ## List and show
 
-`tmux-run list` inventories every task with a log, sorted by session name: running now, done with a recorded status, or ended without a marker. Each line is tab-separated:
+`tmux-run list` inventories every task with a log, sorted by session name: running now, done with a recorded status, or ended without a marker. Each line is tab-separated, with a fourth column only for a tagged task:
 
 ```text
 <session-name>	<state>	<log-path>
+<session-name>	<state>	<log-path>	<tag>
 ```
 
-`<state>` is `running`, `done <n>`, or `ended`: a task is `done <n>` when the log's `__DONE__:<n>` marker is present, `running` when its tmux session is alive, and `ended` otherwise. `--json` prints a JSON array of `{"session","state","status","log"}` objects; `status` is the recorded exit status for `done`, otherwise `null`.
+`<state>` is `running`, `done <n>`, or `ended`: a task is `done <n>` when the log's `__DONE__:<n>` marker is present, `running` when its tmux session is alive, and `ended` otherwise. `--json` prints a JSON array of `{"session","state","status","log","tag"}` objects; `status` is the recorded exit status for `done`, otherwise `null`, and `tag` is the task's tag as a string, or `null` when it has none.
 
-`tmux-run show <session-name>` prints the tail of a task's log without blocking, plus its state. `--lines N` defaults to 40.
+`tmux-run show <session-name>` prints the tail of a task's log without blocking, plus its state. `--lines N` defaults to 40. The `tag:` line appears only for a tagged task.
 
 ```text
 session: <session-name>
 status: <state>
 log: <log-path>
+tag: <tag>
 
 <last N log lines>
 ```
 
-`--json` prints `{"session","state","status","log","lines"}`, where `lines` is an array of strings.
+`--json` prints `{"session","state","status","log","tag","lines"}`, where `tag` is a string or `null` as in `list --json`, and `lines` is an array of strings.
+
+In text output a tag's backslashes, tabs, newlines, carriage returns and other control characters are escaped (`\\`, `\t`, `\n`, `\r`, `\u{1b}`), so a task stays on one line with intact columns; JSON carries the tag as a JSON string. Bytes that are not valid UTF-8 are shown as U+FFFD in both.
 
 Both commands are read-only. `list` exits 0 (including when there are no tasks) and `show` exits 0 whenever the log exists; both exit 2 on a usage error.
 
@@ -150,7 +164,7 @@ hook log: '<hook-log-path>'          (only with --on-exit)
 
 The marker is appended to the log when the command exits, with the command's exit status.
 
-The task name is normalized for tmux (every character outside ASCII letters, digits, `-`, and `_` becomes `_`) and combined with the process id and a timestamp to make the session name unique. State lives in `tmux-run/<session>/` under `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory, holding `run.sh` and `output.log`, and `hook.log` for a task with a hook. The command and its arguments are written into `run.sh` with argument boundaries preserved, rather than interpolated directly into the tmux command line. Nothing is removed until `tmux-run clean` or `tmux-run rm` deletes it.
+The task name is normalized for tmux (every character outside ASCII letters, digits, `-`, and `_` becomes `_`) and combined with the process id and a timestamp to make the session name unique. State lives in `tmux-run/<session>/` under `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory, holding `run.sh` and `output.log`, `hook.log` for a task with a hook, and `tag` for a tagged task. The command and its arguments are written into `run.sh` with argument boundaries preserved, rather than interpolated directly into the tmux command line. Nothing is removed until `tmux-run clean` or `tmux-run rm` deletes it.
 
 ## Agent skill
 
