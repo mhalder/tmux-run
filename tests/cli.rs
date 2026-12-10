@@ -155,6 +155,7 @@ fn wait_reports_recorded_exit_status() {
     let bin = env!("CARGO_BIN_EXE_tmux-run");
 
     let start = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["cli-e2e", "--", "bash", "-c", "exit 7"])
@@ -170,6 +171,7 @@ fn wait_reports_recorded_exit_status() {
     let session = session_name_from(&start.stdout);
 
     let wait = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["wait", &session, "--timeout", "30"])
@@ -215,6 +217,7 @@ fn on_exit_runs_once_the_task_is_done() {
     );
 
     let start = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args([
@@ -242,6 +245,7 @@ fn on_exit_runs_once_the_task_is_done() {
     );
 
     let wait = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["wait", &session, "--timeout", "30"])
@@ -291,6 +295,7 @@ fn wait_reports_status_when_output_lacks_trailing_newline() {
     let bin = env!("CARGO_BIN_EXE_tmux-run");
 
     let start = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args([
@@ -312,6 +317,7 @@ fn wait_reports_status_when_output_lacks_trailing_newline() {
     let session = session_name_from(&start.stdout);
 
     let wait = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["wait", &session, "--timeout", "30"])
@@ -352,6 +358,7 @@ fn list_and_show_report_a_finished_task() {
     let bin = env!("CARGO_BIN_EXE_tmux-run");
 
     let start = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args([
@@ -373,6 +380,7 @@ fn list_and_show_report_a_finished_task() {
     let session = session_name_from(&start.stdout);
 
     let wait = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["wait", &session, "--timeout", "30"])
@@ -390,6 +398,7 @@ fn list_and_show_report_a_finished_task() {
     );
 
     let list = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .arg("list")
@@ -401,12 +410,15 @@ fn list_and_show_report_a_finished_task() {
         String::from_utf8_lossy(&list.stderr)
     );
     let list_out = String::from_utf8_lossy(&list.stdout);
-    assert!(
-        list_out.contains(&format!("{session}\tdone 3\t")),
-        "expected `{session}\\tdone 3\\t` in list output: {list_out}"
+    let log = state_dir.join("tmux-run").join(&session).join("output.log");
+    assert_eq!(
+        list_out,
+        format!("{session}\tdone 3\t{}\n", log.display()),
+        "an untagged task lists three columns"
     );
 
     let list_json = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["list", "--json"])
@@ -422,8 +434,13 @@ fn list_and_show_report_a_finished_task() {
         list_json_out.contains("\"state\":\"done\"") && list_json_out.contains("\"status\":3"),
         "expected done state with status 3 in JSON list output: {list_json_out}"
     );
+    assert!(
+        list_json_out.contains(",\"tag\":null}"),
+        "an untagged task's tag is null: {list_json_out}"
+    );
 
     let show = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["show", &session])
@@ -441,6 +458,28 @@ fn list_and_show_report_a_finished_task() {
     );
     assert!(show_out.contains("hello"), "show output: {show_out}");
     assert!(show_out.contains("world"), "show output: {show_out}");
+    assert!(!show_out.contains("tag:"), "show output: {show_out}");
+
+    let show_json = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("TMUX_TMPDIR", &socket_dir)
+        .args(["show", &session, "--json"])
+        .output()
+        .expect("failed to run tmux-run show --json");
+    assert!(
+        show_json.status.success(),
+        "show --json failed: {}",
+        String::from_utf8_lossy(&show_json.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&show_json.stdout),
+        format!(
+            "{{\"session\":\"{session}\",\"state\":\"done\",\"status\":3,\"log\":\"{}\",\"tag\":null,\"lines\":[\"hello\",\"world\",\"__DONE__:3\"]}}\n",
+            log.display()
+        ),
+        "an untagged task's tag is null"
+    );
 
     let _ = Command::new("tmux")
         .env("TMUX_TMPDIR", &socket_dir)
@@ -463,6 +502,7 @@ fn clean_and_rm_remove_finished_task_state() {
 
     let run = |args: &[&str]| {
         Command::new(bin)
+            .env_remove("TMUX_RUN_TAG")
             .env("XDG_STATE_HOME", &state_dir)
             .env("TMUX_TMPDIR", &socket_dir)
             .args(args)
@@ -542,6 +582,7 @@ fn failed_start_leaves_no_state_behind() {
     // directory is created but before any log exists, the window in which a
     // failed start used to leave state that list and clean could never reach.
     let start = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("PATH", &empty_bin)
         .args(["failed-start", "--", "bash", "-c", "exit 0"])
@@ -582,6 +623,7 @@ fn hook_redirect_failure_preserves_glued_marker_and_wait_status() {
     );
 
     let start = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args([
@@ -603,6 +645,7 @@ fn hook_redirect_failure_preserves_glued_marker_and_wait_status() {
     std::fs::write(&release, b"").expect("failed to release task");
 
     let wait = Command::new(bin)
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["wait", &session, "--timeout", "30"])
@@ -639,6 +682,7 @@ fn clean_preserves_state_while_hook_keeps_session_alive() {
     let bin = env!("CARGO_BIN_EXE_tmux-run");
     let run = |args: &[&str]| {
         Command::new(bin)
+            .env_remove("TMUX_RUN_TAG")
             .env("XDG_STATE_HOME", &state_dir)
             .env("TMUX_TMPDIR", &socket_dir)
             .args(args)
@@ -719,6 +763,7 @@ fn readme_hook_example_handles_an_apostrophe_in_the_working_directory() {
         .replace(" -- cargo test", " -- true");
     let path = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap());
     let start = Command::new("bash")
+        .env_remove("TMUX_RUN_TAG")
         .arg("-c")
         .arg(example)
         .current_dir(&work)
@@ -735,6 +780,7 @@ fn readme_hook_example_handles_an_apostrophe_in_the_working_directory() {
     );
     let session = session_name_from(&start.stdout);
     let wait = Command::new(env!("CARGO_BIN_EXE_tmux-run"))
+        .env_remove("TMUX_RUN_TAG")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["wait", &session, "--timeout", "30"])
@@ -761,6 +807,140 @@ fn readme_hook_example_handles_an_apostrophe_in_the_working_directory() {
 
     assert_eq!(wait.status.code(), Some(0));
     assert_eq!(written, format!("{}\n0\n", work.display()));
+}
+
+/// A stand-in for tmux on `PATH`. `new-session` copies the task's `tag` file,
+/// as it is at that moment, to `$TAG_AT_START` and succeeds without running
+/// anything; every other tmux command fails, so no session is ever alive.
+fn fake_tmux_path(dir: &Path) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin_dir = dir.join("fake-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let tmux = bin_dir.join("tmux");
+    std::fs::write(
+        &tmux,
+        "#!/bin/sh\n\
+         if [ \"$1\" = new-session ]; then\n\
+         \x20 cp \"$XDG_STATE_HOME/tmux-run/$4/tag\" \"$TAG_AT_START\" 2>/dev/null\n\
+         \x20 exit 0\n\
+         fi\n\
+         exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = bin_dir.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    path
+}
+
+#[test]
+fn a_tag_is_stored_verbatim_before_the_session_starts_and_listed() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let state_dir = std::env::temp_dir().join(format!("tmux-run-cli-test-{}", unique_suffix()));
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let path = fake_tmux_path(&state_dir);
+    let at_start = state_dir.join("tag-at-start");
+    let tag = std::ffi::OsStr::from_bytes(b"pi:s\tx\ny\\z\xff");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tmux-run"))
+            .env("XDG_STATE_HOME", &state_dir)
+            .env("PATH", &path)
+            .env("TAG_AT_START", &at_start)
+            .env("TMUX_RUN_TAG", tag)
+            .args(args)
+            .output()
+            .expect("failed to run tmux-run")
+    };
+
+    let start = run(&["cli-tag", "--", "true"]);
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let start_out = String::from_utf8_lossy(&start.stdout).into_owned();
+    let session = session_name_from(&start.stdout);
+    let session_dir = state_dir.join("tmux-run").join(&session);
+    let log = session_dir.join("output.log");
+
+    let list = run(&["list"]);
+    let list_json = run(&["list", "--json"]);
+    let show = run(&["show", &session]);
+    let show_json = run(&["show", &session, "--json"]);
+    let stored = std::fs::read(session_dir.join("tag"));
+    let seen_at_start = std::fs::read(&at_start);
+    let _ = std::fs::remove_dir_all(&state_dir);
+
+    assert!(
+        !start_out.contains("pi:s"),
+        "start output is unchanged: {start_out}"
+    );
+    assert_eq!(
+        seen_at_start.ok().as_deref(),
+        Some(tag.as_bytes()),
+        "the tag is on disk when tmux creates the session"
+    );
+    assert_eq!(stored.ok().as_deref(), Some(tag.as_bytes()));
+    assert_eq!(
+        String::from_utf8_lossy(&list.stdout),
+        format!(
+            "{session}\tended\t{}\tpi:s\\tx\\ny\\\\z\u{fffd}\n",
+            log.display()
+        )
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&list_json.stdout),
+        format!(
+            "[{{\"session\":\"{session}\",\"state\":\"ended\",\"status\":null,\"log\":\"{}\",\"tag\":\"pi:s\\tx\\ny\\\\z\u{fffd}\"}}]\n",
+            log.display()
+        )
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&show.stdout),
+        format!(
+            "session: {session}\nstatus: ended\nlog: {}\ntag: pi:s\\tx\\ny\\\\z\u{fffd}\n\n",
+            log.display()
+        )
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&show_json.stdout),
+        format!(
+            "{{\"session\":\"{session}\",\"state\":\"ended\",\"status\":null,\"log\":\"{}\",\"tag\":\"pi:s\\tx\\ny\\\\z\u{fffd}\",\"lines\":[]}}\n",
+            log.display()
+        )
+    );
+}
+
+#[test]
+fn an_empty_or_unset_tag_stores_nothing() {
+    for tag in [None, Some("")] {
+        let state_dir = std::env::temp_dir().join(format!("tmux-run-cli-test-{}", unique_suffix()));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let path = fake_tmux_path(&state_dir);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tmux-run"));
+        command
+            .env("XDG_STATE_HOME", &state_dir)
+            .env("PATH", &path)
+            .env("TAG_AT_START", state_dir.join("tag-at-start"))
+            .args(["cli-untagged", "--", "true"]);
+        match tag {
+            Some(tag) => command.env("TMUX_RUN_TAG", tag),
+            None => command.env_remove("TMUX_RUN_TAG"),
+        };
+        let start = command.output().expect("failed to run tmux-run");
+        let session = session_name_from(&start.stdout);
+        let leftover = dir_contents(&state_dir);
+        let _ = std::fs::remove_dir_all(&state_dir);
+
+        assert!(start.status.success(), "{tag:?}");
+        assert!(
+            !leftover.contains(&format!("{session}/tag")) && !leftover.contains("tag-at-start"),
+            "{tag:?} stores no tag: {leftover}"
+        );
+    }
 }
 
 #[test]
