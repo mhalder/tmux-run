@@ -13,6 +13,9 @@ const DONE_MARKER_PREFIX: &str = "__DONE__:";
 const LOG_TAIL_BYTES: u64 = 8 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SESSION_CHECK_EVERY: u32 = 4;
+/// An opaque tag for the task, read once when it starts and stored in its
+/// state directory; tmux-run never interprets it.
+const TAG_ENV: &str = "TMUX_RUN_TAG";
 
 const COMPLETION_BASH: &str = include_str!("../completions/tmux-run.bash");
 const COMPLETION_ZSH: &str = include_str!("../completions/_tmux-run");
@@ -220,6 +223,7 @@ struct RuntimePaths {
     script_path: PathBuf,
     log_path: PathBuf,
     hook_log_path: PathBuf,
+    tag_path: PathBuf,
 }
 
 fn main() {
@@ -251,7 +255,7 @@ fn run() -> Result<i32, String> {
             Ok(0)
         }
         CliAction::Run(cli) => {
-            start_task(&cli)?;
+            start_task(&cli, task_tag(env::var_os(TAG_ENV)).as_deref())?;
             Ok(0)
         }
         CliAction::Wait(wait) => run_wait(&wait),
@@ -304,24 +308,42 @@ fn run_list(cli: &ListCli) -> Result<i32, String> {
         for name in names {
             let log = log_path_for(&name);
             let state = session_state(&log, || session_exists(&name))?;
-            objects.push(format!(
-                "{{\"session\":{},\"state\":{},\"status\":{},\"log\":{}}}",
-                json_string(&name),
-                json_string(state.state_word()),
-                json_status(state.status()),
-                json_string(&log.display().to_string()),
-            ));
+            let tag = read_tag(&root.join(&name))?;
+            objects.push(list_json_object(&name, state, &log, tag.as_deref()));
         }
         println!("[{}]", objects.join(","));
     } else {
         for name in names {
             let log = log_path_for(&name);
             let state = session_state(&log, || session_exists(&name))?;
-            println!("{}\t{}\t{}", name, state.human(), log.display());
+            let tag = read_tag(&root.join(&name))?;
+            println!("{}", list_text_row(&name, state, &log, tag.as_deref()));
         }
     }
 
     Ok(0)
+}
+
+fn list_json_object(name: &str, state: SessionState, log: &Path, tag: Option<&str>) -> String {
+    format!(
+        "{{\"session\":{},\"state\":{},\"status\":{},\"log\":{},\"tag\":{}}}",
+        json_string(name),
+        json_string(state.state_word()),
+        json_status(state.status()),
+        json_string(&log.display().to_string()),
+        tag.map_or_else(|| "null".to_string(), json_string),
+    )
+}
+
+/// One `list` line: tab-separated columns, with the tag as a fourth column
+/// only when the task has one.
+fn list_text_row(name: &str, state: SessionState, log: &Path, tag: Option<&str>) -> String {
+    let mut row = format!("{name}\t{}\t{}", state.human(), log.display());
+    if let Some(tag) = tag {
+        row.push('\t');
+        row.push_str(&text_field(tag));
+    }
+    row
 }
 
 fn run_show(cli: &ShowCli) -> Result<i32, String> {
@@ -333,24 +355,18 @@ fn run_show(cli: &ShowCli) -> Result<i32, String> {
 
     let state = session_state(&log, || session_exists(&cli.session_name))?;
     let lines = tail_lines(&log, cli.lines)?;
+    let tag = log.parent().map(read_tag).transpose()?.flatten();
 
     if cli.json {
-        let mut json_lines = Vec::with_capacity(lines.len());
-        for line in &lines {
-            json_lines.push(json_string(line));
-        }
         println!(
-            "{{\"session\":{},\"state\":{},\"status\":{},\"log\":{},\"lines\":[{}]}}",
-            json_string(&cli.session_name),
-            json_string(state.state_word()),
-            json_status(state.status()),
-            json_string(&log.display().to_string()),
-            json_lines.join(","),
+            "{}",
+            show_json_object(&cli.session_name, state, &log, tag.as_deref(), &lines)
         );
     } else {
-        println!("session: {}", cli.session_name);
-        println!("status: {}", state.human());
-        println!("log: {}", log.display());
+        print!(
+            "{}",
+            show_text_header(&cli.session_name, state, &log, tag.as_deref())
+        );
         println!();
         for line in &lines {
             println!("{line}");
@@ -358,6 +374,74 @@ fn run_show(cli: &ShowCli) -> Result<i32, String> {
     }
 
     Ok(0)
+}
+
+fn show_json_object(
+    name: &str,
+    state: SessionState,
+    log: &Path,
+    tag: Option<&str>,
+    lines: &[String],
+) -> String {
+    let json_lines: Vec<String> = lines.iter().map(|line| json_string(line)).collect();
+    format!(
+        "{{\"session\":{},\"state\":{},\"status\":{},\"log\":{},\"tag\":{},\"lines\":[{}]}}",
+        json_string(name),
+        json_string(state.state_word()),
+        json_status(state.status()),
+        json_string(&log.display().to_string()),
+        tag.map_or_else(|| "null".to_string(), json_string),
+        json_lines.join(","),
+    )
+}
+
+/// `show`'s header lines, each ending in a newline; a `tag:` line follows
+/// `log:` only when the task has a tag.
+fn show_text_header(name: &str, state: SessionState, log: &Path, tag: Option<&str>) -> String {
+    let mut header = format!(
+        "session: {name}\nstatus: {}\nlog: {}\n",
+        state.human(),
+        log.display()
+    );
+    if let Some(tag) = tag {
+        header.push_str(&format!("tag: {}\n", text_field(tag)));
+    }
+    header
+}
+
+/// A task's tag from `TMUX_RUN_TAG`; empty or unset means none.
+fn task_tag(value: Option<OsString>) -> Option<OsString> {
+    value.filter(|value| !value.is_empty())
+}
+
+/// The tag stored in a task's state directory, converted lossily to UTF-8 for
+/// display. A missing or empty `tag` file means the task has none.
+fn read_tag(dir: &Path) -> Result<Option<String>, String> {
+    let path = dir.join("tag");
+    match fs::read(&path) {
+        Ok(bytes) if bytes.is_empty() => Ok(None),
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("failed to read {}: {err}", path.display())),
+    }
+}
+
+/// Make a value safe for one tab-separated text column: a backslash, tab,
+/// newline, carriage return, or other control character is escaped, so the
+/// value can neither split a column nor start a new line.
+fn text_field(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '\t' => escaped.push_str("\\t"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            ch if ch.is_control() => escaped.push_str(&format!("\\u{{{:x}}}", u32::from(ch))),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 fn run_clean(cli: &CleanCli) -> Result<i32, String> {
@@ -470,7 +554,7 @@ fn is_older_than(path: &Path, age: Duration, now: SystemTime) -> bool {
         .is_some_and(|elapsed| elapsed >= age)
 }
 
-fn start_task(cli: &Cli) -> Result<(), String> {
+fn start_task(cli: &Cli, tag: Option<&OsStr>) -> Result<(), String> {
     let paths = build_runtime_paths(&cli.task_name)
         .map_err(|err| format!("failed to prepare paths: {err}"))?;
     let hook = cli.on_exit.as_deref().map(|command| Hook {
@@ -481,7 +565,7 @@ fn start_task(cli: &Cli) -> Result<(), String> {
     });
     let script = render_script(&cli.command, hook.as_ref());
 
-    if let Err(err) = launch_task(&paths, &script) {
+    if let Err(err) = launch_task(&paths, &script, tag) {
         remove_state_dir(&paths);
         return Err(err);
     }
@@ -515,11 +599,17 @@ fn new_session_args(session_name: &str, cwd: &Path, runner: &OsStr) -> Vec<OsStr
     ]
 }
 
-/// Write the script and start the tmux session. Splitting this from
-/// `start_task` lets a failure unwind the state directory the caller created.
-fn launch_task(paths: &RuntimePaths, script: &[u8]) -> Result<(), String> {
+/// Write the script and the tag, then start the tmux session. The tag is on
+/// disk before the session exists, so a running task always has it. Splitting
+/// this from `start_task` lets a failure unwind the state directory the caller
+/// created.
+fn launch_task(paths: &RuntimePaths, script: &[u8], tag: Option<&OsStr>) -> Result<(), String> {
     fs::write(&paths.script_path, script)
         .map_err(|err| format!("failed to write {}: {err}", paths.script_path.display()))?;
+    if let Some(tag) = tag {
+        fs::write(&paths.tag_path, tag.as_bytes())
+            .map_err(|err| format!("failed to write {}: {err}", paths.tag_path.display()))?;
+    }
 
     let mut runner = Vec::new();
     runner.extend_from_slice(b"bash ");
@@ -996,6 +1086,7 @@ fn build_runtime_paths_in(root: &Path, task_name: &str) -> io::Result<RuntimePat
         script_path: dir.join("run.sh"),
         log_path: dir.join("output.log"),
         hook_log_path: dir.join("hook.log"),
+        tag_path: dir.join("tag"),
     })
 }
 
@@ -2755,6 +2846,104 @@ mod tests {
         ));
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_or_unset_tag_is_no_tag() {
+        assert_eq!(task_tag(None), None);
+        assert_eq!(task_tag(Some(OsString::new())), None);
+        assert_eq!(
+            task_tag(Some(OsString::from("pi:abc"))),
+            Some(OsString::from("pi:abc"))
+        );
+    }
+
+    #[test]
+    fn read_tag_returns_the_stored_tag_or_none() {
+        let dir = test_dir("tag");
+        assert_eq!(read_tag(&dir).unwrap(), None, "no tag file");
+
+        fs::write(dir.join("tag"), "").unwrap();
+        assert_eq!(read_tag(&dir).unwrap(), None, "an empty tag file");
+
+        fs::write(dir.join("tag"), "pi:s\tx\n").unwrap();
+        assert_eq!(read_tag(&dir).unwrap().as_deref(), Some("pi:s\tx\n"));
+
+        fs::write(dir.join("tag"), b"a\xffb").unwrap();
+        assert_eq!(read_tag(&dir).unwrap().as_deref(), Some("a\u{fffd}b"));
+
+        fs::remove_file(dir.join("tag")).unwrap();
+        fs::create_dir(dir.join("tag")).unwrap();
+        assert!(read_tag(&dir).unwrap_err().contains("failed to read"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn text_field_escapes_what_would_break_a_column_or_a_line() {
+        assert_eq!(text_field("pi:abc-123 café"), "pi:abc-123 café");
+        assert_eq!(text_field("a\tb"), "a\\tb");
+        assert_eq!(text_field("a\nb"), "a\\nb");
+        assert_eq!(text_field("a\rb"), "a\\rb");
+        assert_eq!(text_field("a\\b"), "a\\\\b");
+        assert_eq!(text_field("\u{1b}[0m"), "\\u{1b}[0m");
+        assert_eq!(text_field("\u{7f}\u{85}"), "\\u{7f}\\u{85}");
+    }
+
+    #[test]
+    fn list_rows_append_a_tag_only_when_there_is_one() {
+        let log = Path::new("/s/t/output.log");
+        assert_eq!(
+            list_text_row("t_1-2", SessionState::Done(3), log, None),
+            "t_1-2\tdone 3\t/s/t/output.log"
+        );
+        assert_eq!(
+            list_text_row("t_1-2", SessionState::Running, log, Some("pi:a\tb\nc")),
+            "t_1-2\trunning\t/s/t/output.log\tpi:a\\tb\\nc"
+        );
+        assert_eq!(
+            list_json_object("t_1-2", SessionState::Running, log, None),
+            r#"{"session":"t_1-2","state":"running","status":null,"log":"/s/t/output.log","tag":null}"#
+        );
+        assert_eq!(
+            list_json_object("t_1-2", SessionState::Done(0), log, Some("pi:\"a\"\tb")),
+            r#"{"session":"t_1-2","state":"done","status":0,"log":"/s/t/output.log","tag":"pi:\"a\"\tb"}"#
+        );
+    }
+
+    #[test]
+    fn show_header_adds_a_tag_line_only_when_there_is_one() {
+        let log = Path::new("/s/t/output.log");
+        assert_eq!(
+            show_text_header("t_1-2", SessionState::Ended, log, None),
+            "session: t_1-2\nstatus: ended\nlog: /s/t/output.log\n"
+        );
+        assert_eq!(
+            show_text_header("t_1-2", SessionState::Ended, log, Some("pi:a\nb")),
+            "session: t_1-2\nstatus: ended\nlog: /s/t/output.log\ntag: pi:a\\nb\n"
+        );
+    }
+
+    #[test]
+    fn show_json_carries_the_tag_or_null_before_the_lines() {
+        let log = Path::new("/s/t/output.log");
+        let lines = ["a\"b".to_string(), "c".to_string()];
+        assert_eq!(
+            show_json_object("t_1-2", SessionState::Done(3), log, None, &lines),
+            r#"{"session":"t_1-2","state":"done","status":3,"log":"/s/t/output.log","tag":null,"lines":["a\"b","c"]}"#
+        );
+        assert_eq!(
+            show_json_object("t_1-2", SessionState::Ended, log, Some("pi:\"a\"\tb"), &[]),
+            r#"{"session":"t_1-2","state":"ended","status":null,"log":"/s/t/output.log","tag":"pi:\"a\"\tb","lines":[]}"#
+        );
+    }
+
+    #[test]
+    fn build_runtime_paths_puts_the_tag_beside_the_script() {
+        let root = test_dir("tag-path");
+        let paths = build_runtime_paths_in(&root, "build").unwrap();
+        assert_eq!(paths.tag_path, paths.script_path.with_file_name("tag"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn test_dir(label: &str) -> PathBuf {
