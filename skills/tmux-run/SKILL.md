@@ -50,21 +50,25 @@ tail -n 80 <log-path>
 
 The log appears a moment after `tmux-run` returns, once tmux has started the task; retry a read that finds no file.
 
-To block until the task finishes, wait on the session instead of polling:
+How you learn that a task finished depends on whether anything resumes you after your turn ends.
 
-```sh
-tmux-run wait <session-name> --timeout 600
-```
-
-`tmux-run wait` returns as soon as the marker lands and exits with the recorded status. `--timeout` bounds the wait and exits `124`; a session that ended without a marker exits `3`. Always pass an explicit `--timeout`. Never run `tail -f` on the log from a tool call; it does not return.
-
-`wait` holds your turn for as long as the task runs. When the task may outlast one tool call, have it tell you instead: start it with a hook, then end your turn and let the hook's notice resume you.
+In an interactive session, where a harness inbox or a notification can resume you, do not wait on the task: start it with a hook, end your turn, and let the hook's notice resume you. A tool call that waits holds your turn, and a message the user types lands only once it ends. However short its `--timeout`, a `wait` holds the turn, and a short `wait` run again is a long one.
 
 ```sh
 tmux-run build --on-exit "<notify-command> build \$TMUX_RUN_STATUS" -- cargo test
 ```
 
 The hook runs under `bash -c` once the marker is written, with `TMUX_RUN_STATUS`, `TMUX_RUN_SESSION` and `TMUX_RUN_LOG` set; its output goes to `hook.log` beside the log, and it cannot change the recorded status. It runs in the tmux server's environment, not your shell's, so double-quote the hook to expand your own variables and paths now, and escape the `TMUX_RUN_*` ones so the hook expands them. Point it at whatever reaches you without a poll — your harness's event inbox, a desktop notification. Never wait by sleeping and re-reading the log or `show` in a loop: each round costs a turn and its output, and a `wait` that timed out and is run again is the same loop.
+
+When the notice arrives, read the result with `tmux-run show <session-name>`, which does not block.
+
+Where nothing resumes you (a non-interactive agent run such as `pi -p` or `claude -p`, a script, cron, CI), block on the session instead of polling:
+
+```sh
+tmux-run wait <session-name> --timeout 600
+```
+
+`tmux-run wait` returns as soon as the marker lands and exits with the recorded status. `--timeout` bounds the wait and exits `124`; a session that ended without a marker exits `3`. Always pass an explicit `--timeout`. Never run `tail -f` on the log from a tool call; it does not return.
 
 To inventory tasks and their states, use:
 
@@ -104,7 +108,7 @@ Before you report a task finished, delete the stale sessions and state directori
 
 When `HERDR_ENV=1`, the agent is running inside [Herdr](https://herdr.dev), and the herdr skill's pane workflow is preferred for background commands: split a pane, `herdr pane run`, `herdr pane wait-output`, `herdr pane read`, then `herdr pane close`. Those runs stay visible in the user's layout and use stable pane IDs.
 
-Use tmux-run instead when the result must outlive the session as a file. A Herdr pane keeps no combined log on disk, and `tmux-run wait` reports the command's exact exit status. tmux-run also works where no Herdr server exists, such as cron, plain SSH, and CI.
+Use tmux-run instead when the result must outlive the session as a file. A Herdr pane keeps no combined log on disk, and the `__DONE__:<status>` marker records the command's exact exit status. tmux-run also works where no Herdr server exists, such as cron, plain SSH, and CI.
 
 ## Safety
 
