@@ -714,7 +714,7 @@ fn start_task(cli: &Cli, tag: Option<&OsStr>) -> Result<(), String> {
 
     println!("session: {}", paths.session_name);
     println!("log: {}", paths.log_path.display());
-    println!("wait: tmux-run wait {}", shell_quote(&paths.session_name));
+    println!("show: tmux-run show {}", shell_quote(&paths.session_name));
     println!("completion marker: {DONE_MARKER_PREFIX}<status>");
     println!(
         "attach: tmux attach -t {}",

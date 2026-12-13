@@ -165,7 +165,7 @@ tmux-run rm build_1234-5678 --force
 ```text
 session: <session-name>
 log: <log-path>
-wait: tmux-run wait '<session-name>'
+show: tmux-run show '<session-name>'
 completion marker: __DONE__:<status>
 attach: tmux attach -t '<session-name>'
 follow log: tail -f '<log-path>'

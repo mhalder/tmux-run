@@ -28,13 +28,13 @@ On success it prints:
 ```text
 session: <session-name>
 log: <log-path>
-wait: tmux-run wait '<session-name>'
+show: tmux-run show '<session-name>'
 completion marker: __DONE__:<status>
 attach: tmux attach -t '<session-name>'
 follow log: tail -f '<log-path>'
 ```
 
-Report the session name, log path, and `tmux-run wait` command to the user when starting a background task.
+Report the session name, log path, and `tmux-run show` command to the user when starting a background task.
 
 - The session name is the task name with every character other than ASCII letters, digits, `-`, and `_` replaced by `_`, followed by the process id and a timestamp, so every run gets a new session. Use the printed name; never reconstruct it.
 - The log is `output.log` in a `<session-name>` directory, next to the generated `run.sh`. That directory is under `$TMUX_RUN_STATE_DIR` when it is set and non-empty, otherwise under `tmux-run/` in `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory. Nothing is deleted until you remove it with `tmux-run clean` or `tmux-run rm`.
