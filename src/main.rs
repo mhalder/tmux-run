@@ -29,9 +29,10 @@ const COMPLETION_BASH: &str = include_str!("../completions/tmux-run.bash");
 const COMPLETION_ZSH: &str = include_str!("../completions/_tmux-run");
 const COMPLETION_FISH: &str = include_str!("../completions/tmux-run.fish");
 
-const HELP: &str = "Usage: tmux-run <task-name> [--on-exit <shell-command>] -- <command> [args...]
+const HELP: &str =
+    "Usage: tmux-run <task-name> [--tag <tag>] [--on-exit <shell-command>] -- <command> [args...]
        tmux-run wait <session-name> [--timeout <seconds>]
-       tmux-run list [--json]
+       tmux-run list [--json] [--tag <tag> | --tag-prefix <prefix>]
        tmux-run show <session-name> [--lines <n>] [--json]
        tmux-run clean [--older-than <seconds>] [--dry-run]
        tmux-run rm <session-name> [--force]
@@ -45,6 +46,8 @@ with that status.
 
 Run arguments:
   <task-name>          Name used to build the tmux session name
+  --tag <tag>          Store <tag> with the task for list and show; overrides
+                       TMUX_RUN_TAG
   --on-exit <cmd>      Run <cmd> under bash once the marker is written, with
                        TMUX_RUN_STATUS, TMUX_RUN_SESSION and TMUX_RUN_LOG set;
                        its output goes to hook.log beside output.log
@@ -58,6 +61,9 @@ Wait arguments:
 List subcommand:
   tmux-run list                 List every session's state and log path
   tmux-run list --json          Print the same list as a JSON array
+  tmux-run list --tag <tag>     Only tasks whose tag is exactly <tag>
+  tmux-run list --tag-prefix <prefix>
+                                Only tasks whose tag starts with <prefix>
 
 Show subcommand:
   tmux-run show <session-name>                  Show a session's state and the tail of its log
@@ -79,12 +85,17 @@ Completion subcommand:
   tmux-run completion <shell> --check      Exit 1 if the installed script is missing or differs
   zsh users: add the site-functions directory to $fpath
 
+Environment:
+  TMUX_RUN_TAG         Tag for a task started without --tag
+  TMUX_RUN_STATE_DIR   State directory, used as-is; otherwise tmux-run/ under
+                       $XDG_STATE_HOME, ~/.local/state, or the temp directory
+
 Exit status:
   <status>    status recorded in the completion marker (wait only)
   124         --timeout elapsed
   3           session ended or never existed without a marker, or no log for a session (show);
               rm found no state, or a running task without --force
-  2           usage error
+  2           usage error, or tmux failed (other than no server running)
   1           --check found the installed file missing or stale
 
 Examples:
@@ -93,6 +104,8 @@ Examples:
   tmux-run wait build_1234-5678 --timeout 600
   tmux-run list
   tmux-run list --json
+  tmux-run build --tag pi:1234 -- cargo test
+  tmux-run list --tag-prefix pi:
   tmux-run show build_1234-5678
   tmux-run show build_1234-5678 --lines 20 --json
   tmux-run clean --dry-run
@@ -260,10 +273,10 @@ fn main() {
         Err(err) => {
             eprintln!("error: {err}");
             eprintln!(
-                "usage: tmux-run <task-name> [--on-exit <shell-command>] -- <command> [args...]"
+                "usage: tmux-run <task-name> [--tag <tag>] [--on-exit <shell-command>] -- <command> [args...]"
             );
             eprintln!("       tmux-run wait <session-name> [--timeout <seconds>]");
-            eprintln!("       tmux-run list [--json]");
+            eprintln!("       tmux-run list [--json] [--tag <tag> | --tag-prefix <prefix>]");
             eprintln!("       tmux-run show <session-name> [--lines <n>] [--json]");
             eprintln!("       tmux-run clean [--older-than <seconds>] [--dry-run]");
             eprintln!("       tmux-run rm <session-name> [--force]");
@@ -2496,7 +2509,15 @@ mod tests {
 
         // bash and zsh spell flags literally; fish spells them `-l <flag>`.
         for (label, script) in [("bash", COMPLETION_BASH), ("zsh", COMPLETION_ZSH)] {
-            for token in ["--json", "--lines", "--older-than", "--dry-run", "--force"] {
+            for token in [
+                "--json",
+                "--lines",
+                "--older-than",
+                "--dry-run",
+                "--force",
+                "--tag",
+                "--tag-prefix",
+            ] {
                 assert!(
                     script.contains(token),
                     "{label} script must contain `{token}`"
@@ -2509,6 +2530,8 @@ mod tests {
             "-l older-than",
             "-l dry-run",
             "-l force",
+            "-l tag",
+            "-l tag-prefix",
         ] {
             assert!(
                 COMPLETION_FISH.contains(token),

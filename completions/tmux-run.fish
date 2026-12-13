@@ -1,7 +1,7 @@
 # tmux-run completions for fish
 # Subcommands: list show wait clean rm completion __complete
 # Top-level options: --help --version
-# Subcommand flags: --json --lines --older-than --dry-run --force
+# Subcommand flags: --json --tag --tag-prefix --lines --older-than --dry-run --force
 
 complete -c tmux-run -n '__fish_use_subcommand' -a list -d 'List all sessions and their state' -f
 complete -c tmux-run -n '__fish_use_subcommand' -a show -d 'Show a session and the tail of its log' -f
@@ -17,6 +17,8 @@ complete -c tmux-run -n '__fish_seen_subcommand_from wait' -l timeout -r -d 'Giv
 complete -c tmux-run -n '__fish_seen_subcommand_from wait' -a '(tmux-run __complete sessions (commandline -ct))' -d 'Session name' -f
 
 complete -c tmux-run -n '__fish_seen_subcommand_from list' -l json -d 'Print the list as JSON' -f
+complete -c tmux-run -n '__fish_seen_subcommand_from list' -l tag -r -d 'Only tasks with exactly this tag' -f
+complete -c tmux-run -n '__fish_seen_subcommand_from list' -l tag-prefix -r -d 'Only tasks whose tag starts with this' -f
 
 complete -c tmux-run -n '__fish_seen_subcommand_from show' -l lines -r -d 'Show the last N log lines' -f
 complete -c tmux-run -n '__fish_seen_subcommand_from show' -l json -d 'Print as JSON' -f

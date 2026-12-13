@@ -13,7 +13,10 @@ _tmux-run() {
 
     case "${words[2]}" in
         list)
-            compadd -- --json
+            if [[ "${words[CURRENT-1]}" == "--tag" || "${words[CURRENT-1]}" == "--tag-prefix" ]]; then
+                return
+            fi
+            compadd -- --json --tag --tag-prefix
             ;;
         show)
             if [[ "${words[CURRENT-1]}" == "--lines" ]]; then

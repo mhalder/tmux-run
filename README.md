@@ -34,9 +34,9 @@ Prebuilt binaries are published on [GitHub Releases](https://github.com/mhalder/
 ## Usage
 
 ```text
-tmux-run <task-name> [--on-exit <shell-command>] -- <command> [args...]
+tmux-run <task-name> [--tag <tag>] [--on-exit <shell-command>] -- <command> [args...]
 tmux-run wait <session-name> [--timeout <seconds>]
-tmux-run list [--json]
+tmux-run list [--json] [--tag <tag> | --tag-prefix <prefix>]
 tmux-run show <session-name> [--lines N] [--json]
 tmux-run clean [--older-than <seconds>] [--dry-run]
 tmux-run rm <session-name> [--force]
@@ -62,11 +62,13 @@ tmux-run wait build_1234-5678 --timeout 600
 | --------- | ------- |
 | 0 | ok |
 | 1 | a `--check` found the file missing or stale |
-| 2 | usage error |
+| 2 | usage error, or tmux failed (see below) |
 | 3 | `wait` found the session ended with no marker; `show` found no log for the session; `rm` found no state or a running task without `--force` |
 | 124 | `wait` timed out |
 
 When `wait` finds the marker it exits with the command's recorded exit status rather than one of the codes above.
+
+A task without a marker is `running` or `ended` depending on whether its tmux session is alive. When tmux reports that no server is running, no session is alive. Any other tmux failure, such as `tmux` missing from `PATH`, makes `wait`, `list`, `show`, `clean` and `rm` print `error: ...` and exit 2, rather than report a live task as ended.
 
 ## Run a command when it finishes
 
@@ -94,13 +96,14 @@ tmux-run build --on-exit "$HOME/bin/notify $(printf %q "$PWD") \$TMUX_RUN_STATUS
 
 ## Tag a task
 
-Set `TMUX_RUN_TAG` to label a task, for example with the id of the session that started it, so that caller can find its own tasks in `list`:
+Pass `--tag` or set `TMUX_RUN_TAG` to label a task, for example with the id of the session that started it, so that caller can find its own tasks in `list`:
 
 ```sh
+tmux-run build --tag pi:1234 -- cargo test
 TMUX_RUN_TAG=pi:1234 tmux-run build -- cargo test
 ```
 
-tmux-run reads the variable only when it starts a task; empty or unset means no tag. It never interprets the value: it stores it verbatim in `tag` beside `output.log` before the tmux session is created, so a running task always has its tag on disk, and `list` and `show` print it.
+`--tag` goes before `--` and takes precedence over `TMUX_RUN_TAG`; an empty `--tag` value is a usage error. tmux-run reads the variable only when it starts a task; empty or unset means no tag. It never interprets the value: it stores it verbatim in `tag` beside `output.log` before the tmux session is created, so a running task always has its tag on disk, and `list` and `show` print it.
 
 ## List and show
 
@@ -112,6 +115,13 @@ tmux-run reads the variable only when it starts a task; empty or unset means no 
 ```
 
 `<state>` is `running`, `done <n>`, or `ended`: a task is `done <n>` when the log's `__DONE__:<n>` marker is present, `running` when its tmux session is alive, and `ended` otherwise. `--json` prints a JSON array of `{"session","state","status","log","tag"}` objects; `status` is the recorded exit status for `done`, otherwise `null`, and `tag` is the task's tag as a string, or `null` when it has none.
+
+`--tag <tag>` keeps only tasks whose tag is exactly `<tag>`, and `--tag-prefix <prefix>` only those whose tag starts with `<prefix>`; an untagged task never matches. They compare against the tag as `list --json` shows it, and are mutually exclusive. The filter applies before tmux is asked which sessions are alive, and tmux is asked once for the whole list, only when a listed task has no marker.
+
+```sh
+tmux-run list --tag pi:1234
+tmux-run list --json --tag-prefix pi:
+```
 
 `tmux-run show <session-name>` prints the tail of a task's log without blocking, plus its state. `--lines N` defaults to 40. The `tag:` line appears only for a tagged task.
 
@@ -128,7 +138,7 @@ tag: <tag>
 
 In text output a tag's backslashes, tabs, newlines, carriage returns and other control characters are escaped (`\\`, `\t`, `\n`, `\r`, `\u{1b}`), so a task stays on one line with intact columns; JSON carries the tag as a JSON string. Bytes that are not valid UTF-8 are shown as U+FFFD in both.
 
-Both commands are read-only. `list` exits 0 (including when there are no tasks) and `show` exits 0 whenever the log exists; both exit 2 on a usage error.
+Both commands are read-only. `list` exits 0 (including when there are no tasks) and `show` exits 0 whenever the log exists; both exit 2 on a usage error or a tmux failure.
 
 ## Cleanup
 
@@ -164,7 +174,7 @@ hook log: '<hook-log-path>'          (only with --on-exit)
 
 The marker is appended to the log when the command exits, with the command's exit status.
 
-The task name is normalized for tmux (every character outside ASCII letters, digits, `-`, and `_` becomes `_`) and combined with the process id and a timestamp to make the session name unique. State lives in `tmux-run/<session>/` under `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory, holding `run.sh` and `output.log`, `hook.log` for a task with a hook, and `tag` for a tagged task. The command and its arguments are written into `run.sh` with argument boundaries preserved, rather than interpolated directly into the tmux command line. Nothing is removed until `tmux-run clean` or `tmux-run rm` deletes it.
+The task name is normalized for tmux (every character outside ASCII letters, digits, `-`, and `_` becomes `_`) and combined with the process id and a timestamp to make the session name unique. State lives in `<session>/` under `$TMUX_RUN_STATE_DIR` when it is set and non-empty, otherwise in `tmux-run/<session>/` under `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory, holding `run.sh` and `output.log`, `hook.log` for a task with a hook, and `tag` for a tagged task. The command and its arguments are written into `run.sh` with argument boundaries preserved, rather than interpolated directly into the tmux command line. Nothing is removed until `tmux-run clean` or `tmux-run rm` deletes it. `TMUX_RUN_STATE_DIR` lets a test or harness isolate its state without setting `XDG_STATE_HOME`, which tasks and the tmux server would otherwise inherit.
 
 ## Agent skill
 

@@ -23,7 +23,11 @@ _tmux_run() {
 
     case "$cmd" in
         list)
-            COMPREPLY=( $(compgen -W "--json" -- "$cur") )
+            if [[ "$prev" == "--tag" || "$prev" == "--tag-prefix" ]]; then
+                COMPREPLY=()
+                return
+            fi
+            COMPREPLY=( $(compgen -W "--json --tag --tag-prefix" -- "$cur") )
             ;;
         show)
             if [[ "$prev" == "--lines" ]]; then
