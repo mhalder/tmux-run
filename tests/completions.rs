@@ -166,6 +166,42 @@ fn fish_completes_status_with_its_flag() {
     }
     assert_eq!(fish("tmux-run st"), ["status"]);
     assert_eq!(fish("tmux-run status --j"), ["--json"]);
-    let after = fish("tmux-run status --");
-    assert!(!after.contains(&"--on-exit".to_string()), "{after:?}");
+}
+
+#[test]
+fn bash_still_completes_a_task_named_status() {
+    if !installed("bash") {
+        return;
+    }
+    assert_eq!(bash(&["tmux-run", "status", "--on"]), ["--on-exit"]);
+    assert_eq!(
+        bash(&["tmux-run", "status", "--tag", "x", "--"]),
+        ["--tag", "--on-exit"]
+    );
+    assert!(bash(&["tmux-run", "status", "--tag", ""]).is_empty());
+    assert!(bash(&["tmux-run", "status", "--on-exit", ""]).is_empty());
+    assert!(
+        bash(&["tmux-run", "status", "--tag", "x", "--j"]).is_empty(),
+        "a launch option makes it a task, which takes no --json"
+    );
+    assert!(
+        bash(&["tmux-run", "status", "--json", "--on"]).is_empty(),
+        "--json makes it the subcommand, which takes no launch option"
+    );
+    assert!(bash(&["tmux-run", "status", "--", "--j"]).is_empty());
+    assert!(bash(&["tmux-run", "status", "--tag", "x", "--", "-"]).is_empty());
+}
+
+#[test]
+fn fish_still_completes_a_task_named_status() {
+    if !installed("fish") {
+        return;
+    }
+    let has = |line: &str, word: &str| fish(line).contains(&word.to_string());
+    assert_eq!(fish("tmux-run status --on"), ["--on-exit"]);
+    assert!(has("tmux-run status --tag x --", "--on-exit"));
+    assert!(!has("tmux-run status --tag x --", "--json"));
+    assert!(!has("tmux-run status --json --", "--on-exit"));
+    assert!(!has("tmux-run status -- --j", "--json"));
+    assert!(!has("tmux-run status -- --", "--on-exit"));
 }
