@@ -5,6 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +17,9 @@ const SESSION_CHECK_EVERY: u32 = 4;
 /// An opaque tag for the task, read once when it starts and stored in its
 /// state directory; tmux-run never interprets it.
 const TAG_ENV: &str = "TMUX_RUN_TAG";
+
+/// Makes every suffix unique within this process, whatever the clock reports.
+static SUFFIX_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const COMPLETION_BASH: &str = include_str!("../completions/tmux-run.bash");
 const COMPLETION_ZSH: &str = include_str!("../completions/_tmux-run");
@@ -1337,7 +1341,17 @@ fn unique_suffix() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    format!("{pid}-{nanos}")
+    let seq = SUFFIX_SEQ.fetch_add(1, Ordering::Relaxed);
+    suffix_from(pid, nanos, seq)
+}
+
+/// Format one suffix from a clock reading and a sequence number. The sequence
+/// is what keeps two calls apart: clock granularity is not a uniqueness
+/// guarantee and macOS time has microsecond resolution, so two calls can
+/// observe the same pid and nanos, and two tasks that share a suffix share one
+/// session name and one state directory.
+fn suffix_from(pid: u32, nanos: u128, seq: u64) -> String {
+    format!("{pid}-{nanos}-{seq}")
 }
 
 fn normalize_task_name(task_name: &str) -> String {
@@ -1619,6 +1633,19 @@ fn list_sessions_in(root: &Path, prefix: Option<&OsStr>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two calls that read the same clock tick must still differ: macOS time has
+    /// microsecond resolution, so pid and nanos alone are not unique, and two
+    /// tasks sharing a suffix share one session name and one state directory.
+    #[test]
+    fn two_suffixes_differ_when_the_clock_reading_repeats() {
+        let (pid, nanos) = (process::id(), 1_700_000_000_000_000_000);
+        assert_ne!(
+            suffix_from(pid, nanos, 0),
+            suffix_from(pid, nanos, 1),
+            "suffixes sharing a clock reading must still differ"
+        );
+    }
 
     #[test]
     fn a_session_starts_in_the_callers_directory() {
