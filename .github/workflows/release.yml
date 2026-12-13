@@ -34,10 +34,13 @@ jobs:
             runner: ubuntu-latest
             command: cross
           - target: x86_64-apple-darwin
-            runner: macos-latest
+            # The Intel pool, not the arm64 one: the target builds natively here,
+            # and a capacity squeeze on arm64 macOS runners cannot take both
+            # macOS legs at once. Pinned labels, never `-latest`.
+            runner: macos-26-intel
             command: cargo
           - target: aarch64-apple-darwin
-            runner: macos-latest
+            runner: macos-26
             command: cargo
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -75,11 +78,20 @@ jobs:
         with:
           name: ${{ steps.package.outputs.archive }}
           path: ${{ steps.package.outputs.archive }}
+          # A re-run of the whole matrix after a macOS capacity cancel would
+          # otherwise collide with the artifact the first attempt uploaded.
+          overwrite: true
 
   release:
     name: GitHub Release
     runs-on: ubuntu-latest
     needs: build
+    # GitHub cancels a hosted-runner job it cannot place within 15 minutes, with
+    # no step run at all; on macOS arm64 that happens often enough to matter. A
+    # missing macOS runner must not bury the Linux artifacts, so this job runs
+    # whatever the matrix did and checks what it actually got. The verify job
+    # reports any macOS gap as a failure afterwards.
+    if: ${{ always() }}
     permissions:
       contents: write
     steps:
@@ -89,6 +101,17 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Check the Linux archives were built
+        working-directory: artifacts
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            archive="tmux-run-${version}-${target}.tar.gz"
+            if [ ! -f "$archive" ]; then
+              echo "::error::no $archive; a Linux leg is a real failure, not a macOS runner gap"
+              exit 1
+            fi
+          done
       - name: Generate SHA256SUMS
         working-directory: artifacts
         run: sha256sum -- *.tar.gz > SHA256SUMS
@@ -107,11 +130,17 @@ jobs:
               print
             }
           ' CHANGELOG.md > release-notes.md
-      - name: Create GitHub Release
+      - name: Create or update the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         # Release notes are the CHANGELOG section for the tag's version, with generated notes as fallback.
+        # An existing release means this is a re-run after a failed matrix leg,
+        # so its assets are replaced instead of colliding on create.
         run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber artifacts/*.tar.gz artifacts/SHA256SUMS
+            exit 0
+          fi
           if grep -q '[^[:space:]]' release-notes.md; then
             gh release create "$GITHUB_REF_NAME" \
               --verify-tag \
@@ -123,6 +152,35 @@ jobs:
               --verify-tag \
               --generate-notes \
               artifacts/*.tar.gz artifacts/SHA256SUMS
+          fi
+
+  verify:
+    name: Verify release assets
+    runs-on: ubuntu-latest
+    needs: [build, release]
+    if: ${{ always() }}
+    permissions:
+      contents: read
+    steps:
+      - name: Check every target is attached to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # README.md promises libc-free Linux plus both macOS targets. Whatever
+        # the release carries, this job states the gap instead of leaving it to
+        # someone noticing a missing asset later.
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if ! assets=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'); then
+            echo "::error::$GITHUB_REF_NAME has no release; the release job did not run"
+            exit 1
+          fi
+          missing=
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin; do
+            printf '%s\n' "$assets" | grep -Fqx "tmux-run-${version}-${target}.tar.gz" || missing="$missing $target"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::$GITHUB_REF_NAME is missing assets for:$missing -- a macOS target is missing when GitHub never placed its runner; re-run the failed jobs of this run"
+            exit 1
           fi
 
   publish:
