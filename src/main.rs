@@ -552,7 +552,7 @@ fn show_text_header(name: &str, state: SessionState, log: &Path, tag: Option<&st
 
 fn run_status(cli: &StatusCli) -> Result<i32, String> {
     let name = &cli.session_name;
-    let Some(status) = inspect_task(&state_root(), name, || session_exists(name))? else {
+    let Some(status) = inspect_task(&state_root(), name, || session_alive(name))? else {
         eprintln!("error: no state for {name}");
         return Ok(3);
     };
@@ -1837,6 +1837,48 @@ fn means_no_server(stderr: &str) -> bool {
     })
 }
 
+/// Whether tmux has a session named exactly `session_name`, from one
+/// `tmux has-session` call about that session alone, as `status` needs; a
+/// tmux failure is an error, as in `session_exists`.
+fn session_alive(session_name: &str) -> Result<bool, String> {
+    let output = Command::new("tmux")
+        .args(["has-session", "-t"])
+        .arg(format!("={session_name}"))
+        .output()
+        .map_err(|err| format!("failed to run tmux: {err}"))?;
+    parse_has_session(output.status.code(), &output.stderr)
+}
+
+/// Read `tmux has-session`'s result: exit 0 is alive; exit 1 saying the
+/// session is not found, or that no server is running, is not alive; any
+/// other failure is an error. `code` is `None` when tmux was killed by a
+/// signal.
+fn parse_has_session(code: Option<i32>, stderr: &[u8]) -> Result<bool, String> {
+    if code == Some(0) {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(stderr);
+    let not_found = stderr
+        .lines()
+        .any(|line| line.trim().starts_with("can't find session: "));
+    if code == Some(1) && (not_found || means_no_server(&stderr)) {
+        return Ok(false);
+    }
+    Err(format!(
+        "tmux has-session failed ({}): {}",
+        exit_description(code),
+        stderr.trim()
+    ))
+}
+
+/// How a tmux run ended, for an error message.
+fn exit_description(code: Option<i32>) -> String {
+    code.map_or_else(
+        || "killed by a signal".to_string(),
+        |code| format!("exit {code}"),
+    )
+}
+
 /// The names of every live tmux session, from one `tmux list-sessions` call.
 fn live_sessions() -> Result<HashSet<String>, String> {
     let output = Command::new("tmux")
@@ -1864,12 +1906,9 @@ fn parse_live_sessions(
     if code == Some(1) && means_no_server(&stderr) {
         return Ok(HashSet::new());
     }
-    let status = code.map_or_else(
-        || "killed by a signal".to_string(),
-        |code| format!("exit {code}"),
-    );
     Err(format!(
-        "tmux list-sessions failed ({status}): {}",
+        "tmux list-sessions failed ({}): {}",
+        exit_description(code),
         stderr.trim()
     ))
 }
@@ -4386,6 +4425,47 @@ mod tests {
             "failed to connect to server\n",
         ] {
             assert!(means_no_server(stderr), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn has_session_tells_a_missing_session_from_a_tmux_failure() {
+        assert_eq!(parse_has_session(Some(0), b""), Ok(true));
+        for stderr in [
+            "can't find session: b_1-2\n",
+            "  can't find session: b_1-2\r\n",
+            "no server running on /tmp/tmux-1000/default\n",
+            "error connecting to /tmp/tmux-1000/default (No such file or directory)\n",
+        ] {
+            assert_eq!(
+                parse_has_session(Some(1), stderr.as_bytes()),
+                Ok(false),
+                "{stderr}"
+            );
+        }
+        for (code, stderr, status) in [
+            (
+                Some(1),
+                "error connecting to /tmp/x (Permission denied)\n",
+                "exit 1",
+            ),
+            (
+                Some(1),
+                "error connecting to /tmp/can't find session: x/d (Permission denied)\n",
+                "exit 1",
+            ),
+            (Some(1), "unknown command: has-session\n", "exit 1"),
+            (Some(2), "can't find session: b_1-2\n", "exit 2"),
+            (None, "can't find session: b_1-2\n", "killed by a signal"),
+        ] {
+            assert_eq!(
+                parse_has_session(code, stderr.as_bytes()),
+                Err(format!(
+                    "tmux has-session failed ({status}): {}",
+                    stderr.trim()
+                )),
+                "{stderr}"
+            );
         }
     }
 

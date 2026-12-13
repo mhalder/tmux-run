@@ -1015,7 +1015,9 @@ fn unique_suffix_is_unique_across_threads() {
 /// changing `$FAKE_TMUX_LIVE`. `list-sessions` follows `$FAKE_TMUX_LIST`: `none`
 /// answers as tmux does with no server running, `fail` as an unexpected tmux
 /// error, and anything else prints the file `$FAKE_TMUX_LIVE` (one session
-/// name per line) as the live sessions.
+/// name per line) as the live sessions. `has-session -t =<name>` follows
+/// `$FAKE_TMUX_LIST` the same way, succeeding when `<name>` is a line of
+/// `$FAKE_TMUX_LIVE` and failing as tmux does for a missing session otherwise.
 fn scripted_tmux_path(dir: &Path) -> std::ffi::OsString {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1040,6 +1042,14 @@ fn scripted_tmux_path(dir: &Path) -> std::ffi::OsString {
          \x20     fail) echo 'fake tmux exploded' >&2; exit 1 ;;\n\
          \x20     *) cat \"$FAKE_TMUX_LIVE\" 2>/dev/null; exit 0 ;;\n\
          \x20   esac ;;\n\
+         \x20 has-session)\n\
+         \x20   case \"$FAKE_TMUX_LIST\" in\n\
+         \x20     none) echo 'no server running on /tmp/fake/default' >&2; exit 1 ;;\n\
+         \x20     fail) echo 'fake tmux exploded' >&2; exit 1 ;;\n\
+         \x20   esac\n\
+         \x20   name=\"${3#=}\"\n\
+         \x20   grep -qxF -- \"$name\" \"$FAKE_TMUX_LIVE\" 2>/dev/null && exit 0\n\
+         \x20   echo \"can't find session: $name\" >&2; exit 1 ;;\n\
          esac\n\
          echo \"unknown command: $1\" >&2\n\
          exit 1\n",
@@ -1729,8 +1739,8 @@ fn status_reads_a_legacy_task_without_meta_json() {
     );
     assert_eq!(
         fake.calls(),
-        ["list-sessions -F #{session_name}"],
-        "one liveness query for one session"
+        ["has-session -t =old_2-2"],
+        "one liveness query, for that session only"
     );
 }
 
