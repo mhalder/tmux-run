@@ -2760,6 +2760,54 @@ mod tests {
     }
 
     #[test]
+    fn a_live_session_is_asked_once_every_few_ticks() {
+        let dir = test_dir("wait-cadence");
+        let log = dir.join("output.log");
+        fs::write(&log, "still running\n").unwrap();
+
+        // Ticks 0 to 3 run before a 600 ms timeout; only tick 0 is a multiple
+        // of SESSION_CHECK_EVERY, and a live answer needs no second look.
+        let mut calls = 0;
+        let outcome = poll_until_done(
+            &log,
+            || {
+                calls += 1;
+                Ok(true)
+            },
+            Some(Duration::from_millis(600)),
+        )
+        .unwrap();
+        assert_eq!(outcome, WaitOutcome::TimedOut);
+        assert_eq!(calls, 1);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_live_answer_skips_the_ended_double_check() {
+        let dir = test_dir("wait-live");
+        let log = dir.join("output.log");
+        fs::write(&log, "still running\n").unwrap();
+
+        // Alive at the first check; a second check, which only the ended path
+        // makes, would see the session gone.
+        let mut calls = 0;
+        let outcome = poll_until_done(
+            &log,
+            || {
+                calls += 1;
+                Ok(calls == 1)
+            },
+            Some(Duration::ZERO),
+        )
+        .unwrap();
+        assert_eq!(outcome, WaitOutcome::TimedOut);
+        assert_eq!(calls, 1);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn parses_list_subcommand() {
         assert_eq!(
             parse_args(["list"].into_iter().map(OsString::from)).unwrap(),
