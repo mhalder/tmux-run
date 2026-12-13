@@ -618,10 +618,15 @@ fn remove_finished_state(dir: &Path) -> Result<bool, String> {
 }
 
 fn run_rm(cli: &RmCli) -> Result<i32, String> {
-    remove_in(&state_root(), cli)
+    remove_in(&state_root(), cli, live_sessions)
 }
 
-fn remove_in(root: &Path, cli: &RmCli) -> Result<i32, String> {
+/// `live` is asked only when the task has state to remove.
+fn remove_in(
+    root: &Path,
+    cli: &RmCli,
+    live: impl FnOnce() -> Result<HashSet<String>, String>,
+) -> Result<i32, String> {
     let name = &cli.session_name;
     let dir = root.join(name);
     // The directory is created before tmux starts, so it is the reliable
@@ -631,7 +636,7 @@ fn remove_in(root: &Path, cli: &RmCli) -> Result<i32, String> {
         return Ok(3);
     }
 
-    let alive = session_exists(name)?;
+    let alive = live()?.contains(name);
     if alive && !cli.force {
         eprintln!("error: session {name} is running; pass --force to kill it and remove its state");
         return Ok(3);
@@ -3181,18 +3186,54 @@ mod tests {
             session_name: name.clone(),
             force: false,
         };
-        assert_eq!(remove_in(&root, &cli).unwrap(), 0);
+        assert_eq!(remove_in(&root, &cli, no_live).unwrap(), 0);
         assert!(!dir.exists());
 
         // A session with no state is exit 3, not a hard error.
-        assert_eq!(remove_in(&root, &cli).unwrap(), 3);
+        assert_eq!(remove_in(&root, &cli, no_live).unwrap(), 3);
 
         // A state directory whose log never appeared (tmux killed early) is
         // still removable; the directory is created before tmux starts.
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("run.sh"), "#!/usr/bin/env bash\n").unwrap();
-        assert_eq!(remove_in(&root, &cli).unwrap(), 0);
+        assert_eq!(remove_in(&root, &cli, no_live).unwrap(), 0);
         assert!(!dir.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rm_refuses_a_live_task_and_propagates_a_tmux_failure() {
+        let root = test_dir("rm-live");
+        let dir = root.join("run_1-1");
+        fs::create_dir_all(&dir).unwrap();
+        let cli = RmCli {
+            session_name: "run_1-1".to_string(),
+            force: false,
+        };
+
+        assert_eq!(
+            remove_in(&root, &cli, || Ok(names(&["run_1-1"]))).unwrap(),
+            3
+        );
+        assert!(dir.exists());
+        assert_eq!(
+            remove_in(&root, &cli, || Err("tmux broke".to_string())).unwrap_err(),
+            "tmux broke"
+        );
+        assert!(dir.exists());
+
+        let missing = RmCli {
+            session_name: "gone_2-2".to_string(),
+            force: false,
+        };
+        assert_eq!(
+            remove_in(&root, &missing, || panic!(
+                "no state, so tmux is never asked"
+            ))
+            .unwrap(),
+            3
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
