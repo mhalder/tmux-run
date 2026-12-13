@@ -1,6 +1,7 @@
 # bash completion for tmux-run
 # Subcommands: list show wait clean rm completion __complete
 # Top-level options: --help --version
+# Launch options, after a task name: --tag --on-exit
 
 _tmux_run() {
     local cur prev
@@ -10,18 +11,20 @@ _tmux_run() {
     local subcommands="list show wait clean rm completion __complete"
     local top_options="--help --version"
     local completion_options="--install --check"
+    local launch_options="--tag --on-exit"
     local shells="bash zsh fish"
 
+    # Only the first word names a subcommand; a later one is an option value
+    # (`list --tag clean`) or part of a task's command.
     local i cmd=""
-    for ((i = 1; i < COMP_CWORD; i++)); do
-        case "${COMP_WORDS[i]}" in
-            list|show|wait|clean|rm|completion|__complete)
-                cmd="${COMP_WORDS[i]}"
-                ;;
-        esac
-    done
+    if ((COMP_CWORD > 1)); then
+        cmd="${COMP_WORDS[1]}"
+    fi
 
     case "$cmd" in
+        "")
+            COMPREPLY=( $(compgen -W "$subcommands $top_options" -- "$cur") )
+            ;;
         list)
             if [[ "$prev" == "--tag" || "$prev" == "--tag-prefix" ]]; then
                 COMPREPLY=()
@@ -69,8 +72,23 @@ _tmux_run() {
         __complete)
             COMPREPLY=( $(compgen -W "sessions" -- "$cur") )
             ;;
+        -*)
+            COMPREPLY=()
+            ;;
         *)
-            COMPREPLY=( $(compgen -W "$subcommands $top_options" -- "$cur") )
+            # A task name: launch options until `--`, after which the words are
+            # the task's command.
+            for ((i = 2; i < COMP_CWORD; i++)); do
+                if [[ "${COMP_WORDS[i]}" == "--" ]]; then
+                    COMPREPLY=()
+                    return
+                fi
+            done
+            if [[ "$prev" == "--tag" || "$prev" == "--on-exit" ]]; then
+                COMPREPLY=()
+                return
+            fi
+            COMPREPLY=( $(compgen -W "$launch_options" -- "$cur") )
             ;;
     esac
 }

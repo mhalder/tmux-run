@@ -1,0 +1,150 @@
+//! The completion scripts, run by the shells they are for. A test whose shell
+//! is not installed passes without checking anything, as the completions gate
+//! skips it.
+
+use std::path::Path;
+use std::process::Command;
+
+fn script(name: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("completions")
+        .join(name)
+        .display()
+        .to_string()
+}
+
+fn installed(shell: &str) -> bool {
+    Command::new(shell)
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// Bash's candidates when `words` are on the line and the last is the word
+/// under the cursor, possibly empty.
+fn bash(words: &[&str]) -> Vec<String> {
+    let output = Command::new("bash")
+        .args([
+            "--norc",
+            "-c",
+            "source \"$1\"; shift; COMP_WORDS=(\"$@\"); COMP_CWORD=$((${#COMP_WORDS[@]} - 1)); \
+             _tmux_run; printf '%s\\n' \"${COMPREPLY[@]}\"",
+            "bash",
+        ])
+        .arg(script("tmux-run.bash"))
+        .args(words)
+        .output()
+        .expect("failed to run bash");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Fish's candidates for the command line `line`, cursor at its end.
+fn fish(line: &str) -> Vec<String> {
+    let output = Command::new("fish")
+        .args(["--no-config", "-c", "source $argv[1]; complete -C $argv[2]"])
+        .arg(script("tmux-run.fish"))
+        .arg(line)
+        .output()
+        .expect("failed to run fish");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.split('\t').next().unwrap_or("").to_owned())
+        .collect()
+}
+
+#[test]
+fn bash_completes_subcommands_at_the_first_word() {
+    if !installed("bash") {
+        return;
+    }
+    assert_eq!(bash(&["tmux-run", "l"]), ["list"]);
+    assert_eq!(bash(&["tmux-run", "--v"]), ["--version"]);
+}
+
+#[test]
+fn bash_offers_launch_options_after_a_task_name_until_the_separator() {
+    if !installed("bash") {
+        return;
+    }
+    assert_eq!(bash(&["tmux-run", "build", "-"]), ["--tag", "--on-exit"]);
+    assert_eq!(
+        bash(&["tmux-run", "build", "--tag", "x", "--on-exit", "y", "--"]),
+        ["--tag", "--on-exit"]
+    );
+    assert!(bash(&["tmux-run", "build", "--tag", ""]).is_empty());
+    assert!(bash(&["tmux-run", "build", "--on-exit", ""]).is_empty());
+    assert!(bash(&["tmux-run", "build", "--", "-"]).is_empty());
+    assert!(bash(&["tmux-run", "build", "--tag", "x", "--", "cargo", "-"]).is_empty());
+}
+
+#[test]
+fn bash_does_not_read_a_tag_value_as_a_subcommand() {
+    if !installed("bash") {
+        return;
+    }
+    assert_eq!(
+        bash(&["tmux-run", "list", "--tag", "clean", "--j"]),
+        ["--json"]
+    );
+    assert_eq!(
+        bash(&["tmux-run", "list", "--tag-prefix", "rm", ""]),
+        ["--json", "--tag", "--tag-prefix"]
+    );
+    assert!(bash(&["tmux-run", "list", "--tag-prefix", ""]).is_empty());
+}
+
+#[test]
+fn fish_completes_subcommands_at_the_first_word() {
+    if !installed("fish") {
+        return;
+    }
+    assert_eq!(fish("tmux-run l"), ["list"]);
+    assert_eq!(fish("tmux-run completion "), ["bash", "fish", "zsh"]);
+    let options = fish("tmux-run completion bash --");
+    assert!(
+        options.contains(&"--install".to_string()) && options.contains(&"--check".to_string()),
+        "{options:?}"
+    );
+    assert_eq!(fish("tmux-run wait --t"), ["--timeout"]);
+}
+
+#[test]
+fn fish_offers_launch_options_after_a_task_name_until_the_separator() {
+    if !installed("fish") {
+        return;
+    }
+    let options = fish("tmux-run build --");
+    assert!(
+        options.contains(&"--tag".to_string()) && options.contains(&"--on-exit".to_string()),
+        "{options:?}"
+    );
+    assert!(!options.contains(&"--help".to_string()), "{options:?}");
+
+    let after = fish("tmux-run build --tag x -- --");
+    assert!(!after.contains(&"--tag".to_string()), "{after:?}");
+    assert!(!after.contains(&"--on-exit".to_string()), "{after:?}");
+}
+
+#[test]
+fn fish_does_not_read_a_tag_value_as_a_subcommand() {
+    if !installed("fish") {
+        return;
+    }
+    let mut options = fish("tmux-run list --tag clean --");
+    options.sort();
+    assert_eq!(options, ["--json", "--tag", "--tag-prefix"]);
+}

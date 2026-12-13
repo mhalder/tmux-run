@@ -2,9 +2,11 @@
 
 # Subcommands: list show wait clean rm completion __complete
 # Top-level options: --help --version
+# Launch options, after a task name: --tag --on-exit
 
 _tmux-run() {
     local -a sessions
+    local i
 
     if (( CURRENT == 2 )); then
         compadd -- list show wait clean rm completion __complete --help --version
@@ -55,8 +57,18 @@ _tmux-run() {
         __complete)
             compadd -- sessions
             ;;
+        -*)
+            ;;
         *)
-            compadd -- list show wait clean rm completion __complete --help --version
+            # A task name: launch options until `--`, after which the words are
+            # the task's command.
+            for (( i = 3; i < CURRENT; i++ )); do
+                [[ "${words[i]}" == "--" ]] && return
+            done
+            if [[ "${words[CURRENT-1]}" == "--tag" || "${words[CURRENT-1]}" == "--on-exit" ]]; then
+                return
+            fi
+            compadd -- --tag --on-exit
             ;;
     esac
 }
