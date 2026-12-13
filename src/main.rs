@@ -2534,6 +2534,7 @@ mod tests {
                 "--force",
                 "--tag",
                 "--tag-prefix",
+                "--on-exit",
             ] {
                 assert!(
                     script.contains(token),
@@ -2549,6 +2550,7 @@ mod tests {
             "-l force",
             "-l tag",
             "-l tag-prefix",
+            "-l on-exit",
         ] {
             assert!(
                 COMPLETION_FISH.contains(token),
