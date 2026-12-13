@@ -37,8 +37,8 @@ follow log: tail -f '<log-path>'
 Report the session name, log path, and `tmux-run wait` command to the user when starting a background task.
 
 - The session name is the task name with every character other than ASCII letters, digits, `-`, and `_` replaced by `_`, followed by the process id and a timestamp, so every run gets a new session. Use the printed name; never reconstruct it.
-- The log is `output.log` in a `<session-name>` directory under `tmux-run/` in `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory, next to the generated `run.sh`. Nothing is deleted until you remove it with `tmux-run clean` or `tmux-run rm`.
-- A usage error (no task name, no `--`, or nothing after it; `--on-exit` without a command or given twice; no session name, a session name that is not one tmux-run printed, or a bad `--timeout`) prints `error: ...` and exits 2 without starting or waiting on anything.
+- The log is `output.log` in a `<session-name>` directory, next to the generated `run.sh`. That directory is under `$TMUX_RUN_STATE_DIR` when it is set and non-empty, otherwise under `tmux-run/` in `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory. Nothing is deleted until you remove it with `tmux-run clean` or `tmux-run rm`.
+- A usage error (no task name, no `--`, or nothing after it; `--on-exit` without a command or given twice; `--tag` empty or given twice; no session name, a session name that is not one tmux-run printed, or a bad `--timeout`) prints `error: ...` and exits 2 without starting or waiting on anything. A tmux failure other than no server running (for example `tmux` missing from `PATH`) also exits 2 with `error: ...` from `wait`, `list`, `show`, `clean` and `rm`, instead of reporting a live task as ended.
 
 ## Monitor and finish
 
@@ -78,7 +78,9 @@ tmux-run list
 
 It prints one tab-separated line per task: session name, state (`running`, `done <n>`, or `ended`), log path, and, for a tagged task, its tag. `--json` prints the same as JSON objects with the recorded status where available and a `tag` that is a string or `null`.
 
-A task is tagged when `TMUX_RUN_TAG` is set and non-empty in the environment that starts it (`TMUX_RUN_TAG=<tag> tmux-run <task-name> -- <command>`). tmux-run stores the tag beside the log before the session starts and never interprets it; your harness may set it to find its own tasks. Text output escapes tabs, newlines and other control characters in it.
+A task is tagged when it starts with `--tag <tag>` before `--` (`tmux-run <task-name> --tag <tag> -- <command>`), or with `TMUX_RUN_TAG` set and non-empty in its environment; `--tag` wins over the variable. tmux-run stores the tag beside the log before the session starts and never interprets it; your harness may set it to find its own tasks. Text output escapes tabs, newlines and other control characters in it.
+
+To list only your own tasks, filter by tag: `tmux-run list --tag <tag>` keeps tasks tagged exactly `<tag>`, and `tmux-run list --tag-prefix <prefix>` those whose tag starts with `<prefix>`. Pass one or the other, not both. Other tasks are not inspected in tmux at all.
 
 To read a task's tail and status without blocking or needing the log path, use:
 
