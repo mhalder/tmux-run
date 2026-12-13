@@ -976,3 +976,128 @@ fn unique_suffix_is_unique_across_threads() {
         sample.join(", ")
     );
 }
+
+/// A scripted stand-in for tmux on `PATH`. Every call appends its arguments as
+/// one line to `$FAKE_TMUX_CALLS`. `new-session` and `kill-session` succeed
+/// without running anything. `list-sessions` follows `$FAKE_TMUX_LIST`: `none`
+/// answers as tmux does with no server running, `fail` as an unexpected tmux
+/// error, and anything else prints the file `$FAKE_TMUX_LIVE` (one session
+/// name per line) as the live sessions.
+fn scripted_tmux_path(dir: &Path) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin_dir = dir.join("scripted-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let tmux = bin_dir.join("tmux");
+    std::fs::write(
+        &tmux,
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$*\" >> \"$FAKE_TMUX_CALLS\"\n\
+         case \"$1\" in\n\
+         \x20 new-session|kill-session) exit 0 ;;\n\
+         \x20 list-sessions)\n\
+         \x20   case \"$FAKE_TMUX_LIST\" in\n\
+         \x20     none) echo 'no server running on /tmp/fake/default' >&2; exit 1 ;;\n\
+         \x20     fail) echo 'fake tmux exploded' >&2; exit 1 ;;\n\
+         \x20     *) cat \"$FAKE_TMUX_LIVE\" 2>/dev/null; exit 0 ;;\n\
+         \x20   esac ;;\n\
+         esac\n\
+         echo \"unknown command: $1\" >&2\n\
+         exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = bin_dir.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    path
+}
+
+/// A temp directory holding an isolated `TMUX_RUN_STATE_DIR` (`state/`) and
+/// the scripted tmux's files.
+struct Scripted {
+    dir: PathBuf,
+    path: std::ffi::OsString,
+}
+
+impl Scripted {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("tmux-run-cli-test-{}", unique_suffix()));
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        let path = scripted_tmux_path(&dir);
+        Scripted { dir, path }
+    }
+
+    fn state(&self) -> PathBuf {
+        self.dir.join("state")
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn clear_calls(&self) {
+        let _ = std::fs::remove_file(self.dir.join("calls"));
+    }
+
+    /// A task directory as tmux-run leaves it: `output.log` with `log`, and a
+    /// `tag` file when `tag` is given.
+    fn task(&self, name: &str, log: &str, tag: Option<&str>) {
+        let dir = self.state().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("output.log"), log).unwrap();
+        if let Some(tag) = tag {
+            std::fs::write(dir.join("tag"), tag).unwrap();
+        }
+    }
+
+    fn run(&self, list_mode: &str, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_tmux-run"))
+            .env_remove("TMUX_RUN_TAG")
+            .env("TMUX_RUN_STATE_DIR", self.state())
+            .env("XDG_STATE_HOME", self.dir.join("xdg-must-stay-empty"))
+            .env("PATH", &self.path)
+            .env("FAKE_TMUX_CALLS", self.dir.join("calls"))
+            .env("FAKE_TMUX_LIST", list_mode)
+            .env("FAKE_TMUX_LIVE", self.dir.join("live"))
+            .args(args)
+            .output()
+            .expect("failed to run tmux-run")
+    }
+}
+
+impl Drop for Scripted {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn tmux_run_state_dir_holds_the_state_instead_of_xdg_state_home() {
+    let fake = Scripted::new();
+
+    let start = fake.run("none", &["cli-state-dir", "--", "true"]);
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let session = session_name_from(&start.stdout);
+    let log = fake.state().join(&session).join("output.log");
+
+    assert!(log.is_file(), "state: {}", dir_contents(&fake.dir));
+    assert!(
+        !fake.dir.join("xdg-must-stay-empty").exists(),
+        "XDG_STATE_HOME was used: {}",
+        dir_contents(&fake.dir)
+    );
+    let list = fake.run("none", &["list"]);
+    assert_eq!(
+        String::from_utf8_lossy(&list.stdout),
+        format!("{session}\tended\t{}\n", log.display())
+    );
+}

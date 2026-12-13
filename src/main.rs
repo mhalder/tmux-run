@@ -17,6 +17,9 @@ const SESSION_CHECK_EVERY: u32 = 4;
 /// An opaque tag for the task, read once when it starts and stored in its
 /// state directory; tmux-run never interprets it.
 const TAG_ENV: &str = "TMUX_RUN_TAG";
+/// The state root itself, ahead of every other location; lets a harness
+/// isolate state without setting `XDG_STATE_HOME` for its children.
+const STATE_DIR_ENV: &str = "TMUX_RUN_STATE_DIR";
 
 /// Makes every suffix unique within this process, whatever the clock reports.
 static SUFFIX_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1094,14 +1097,26 @@ fn build_runtime_paths_in(root: &Path, task_name: &str) -> io::Result<RuntimePat
     })
 }
 
-/// Where task state lives: `XDG_STATE_HOME`, then `~/.local/state`, then the
-/// system temp directory. Temp is the last resort so a temp sweep cannot take
-/// the completion marker, and with it the exit status, before it is read.
+/// Where task state lives: `TMUX_RUN_STATE_DIR` as-is, then `tmux-run` under
+/// `XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory.
+/// Temp is the last resort so a temp sweep cannot take the completion marker,
+/// and with it the exit status, before it is read.
 fn state_root() -> PathBuf {
-    state_root_from(env::var_os("XDG_STATE_HOME"), env::var_os("HOME"))
+    state_root_from(
+        env::var_os(STATE_DIR_ENV),
+        env::var_os("XDG_STATE_HOME"),
+        env::var_os("HOME"),
+    )
 }
 
-fn state_root_from(xdg_state_home: Option<OsString>, home: Option<OsString>) -> PathBuf {
+fn state_root_from(
+    state_dir: Option<OsString>,
+    xdg_state_home: Option<OsString>,
+    home: Option<OsString>,
+) -> PathBuf {
+    if let Some(dir) = state_dir.filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
     if let Some(dir) = xdg_state_home.filter(|value| !value.is_empty()) {
         return PathBuf::from(dir).join("tmux-run");
     }
@@ -2295,18 +2310,49 @@ mod tests {
     fn resolves_state_root_from_environment_values() {
         assert_eq!(
             state_root_from(
+                None,
                 Some(OsString::from("/state")),
                 Some(OsString::from("/home/u"))
             ),
             PathBuf::from("/state/tmux-run")
         );
         assert_eq!(
-            state_root_from(None, Some(OsString::from("/home/u"))),
+            state_root_from(None, None, Some(OsString::from("/home/u"))),
             PathBuf::from("/home/u/.local/state/tmux-run")
         );
         assert_eq!(
-            state_root_from(Some(OsString::new()), Some(OsString::from("/home/u"))),
+            state_root_from(None, Some(OsString::new()), Some(OsString::from("/home/u"))),
             PathBuf::from("/home/u/.local/state/tmux-run")
+        );
+        assert_eq!(
+            state_root_from(None, None, None),
+            env::temp_dir().join("tmux-run")
+        );
+    }
+
+    #[test]
+    fn tmux_run_state_dir_is_the_root_ahead_of_every_other_location() {
+        assert_eq!(
+            state_root_from(
+                Some(OsString::from("/iso")),
+                Some(OsString::from("/state")),
+                Some(OsString::from("/home/u"))
+            ),
+            PathBuf::from("/iso"),
+            "used as-is, with no tmux-run component appended"
+        );
+        assert_eq!(
+            state_root_from(Some(OsString::from("/iso")), None, None),
+            PathBuf::from("/iso")
+        );
+        assert_eq!(
+            state_root_from(
+                Some(OsString::new()),
+                Some(OsString::from("/state")),
+                Some(OsString::from("/home/u"))
+            ),
+            PathBuf::from("/state/tmux-run"),
+            "empty means unset"
         );
     }
 
