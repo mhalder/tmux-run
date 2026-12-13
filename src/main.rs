@@ -664,6 +664,16 @@ fn inspect_task(
                 .map_or(HookStatus::Unknown, HookStatus::from_code),
         },
     };
+    // The hook runs after the marker, so a hook outcome read after the task
+    // looked running means the command finished in between: read the marker
+    // again rather than pair `running` with a finished hook. A hook record
+    // with no marker left to read still means the command is over.
+    let state = match (state, hook) {
+        (SessionState::Running, HookStatus::Ok | HookStatus::Failed) => {
+            read_done_marker(&log)?.map_or(SessionState::Ended, SessionState::Done)
+        }
+        (state, _) => state,
+    };
     // Read after the marker: the wrapper writes `ended_at` before it, so a
     // task seen done has its end time.
     let ended_at = read_ended_at(&dir)?;
@@ -5084,6 +5094,17 @@ mod tests {
     const HOOK_META: &str = r#"{"schema":1,"task":"t","cwd":"/w","argv":["true"],"created_at":"2026-12-13T17:50:00Z","has_hook":true}"#;
     const PLAIN_META: &str = r#"{"schema":1,"task":"t","has_hook":false}"#;
 
+    /// A complete schema-1 `meta.json` for `session`.
+    fn meta_for(session: &str, has_hook: bool) -> String {
+        format!(
+            r#"{{"schema":1,"session":"{session}","task":"t","tag":null,"cwd":"/w","argv":["true"],"created_at":"2026-12-13T17:50:00Z","has_hook":{has_hook}}}"#
+        )
+    }
+
+    fn hook_meta(session: &str) -> String {
+        meta_for(session, true)
+    }
+
     fn inspect_with(root: &Path, name: &str, alive: bool) -> (TaskStatus, u32) {
         let mut calls = 0;
         let status = inspect_task(root, name, || {
@@ -5251,6 +5272,50 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(status.hook, HookStatus::Failed);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inspect_task_never_pairs_a_running_task_with_a_finished_hook() {
+        let root = test_dir("inspect-torn");
+        let dir = write_records(&root, "t_1", Some("work\n"), Some(&hook_meta("t_1")), None);
+
+        // tmux sees the session alive, then the command, its marker, its end
+        // time and its hook all finish before hook.status is read.
+        let finish = |hook: &str| {
+            fs::write(dir.join("output.log"), "work\n__DONE__:5\n").unwrap();
+            fs::write(dir.join("ended_at"), "2026-12-13T17:51:00Z\n").unwrap();
+            fs::write(dir.join("hook.status"), hook).unwrap();
+            Ok(true)
+        };
+        let status = inspect_task(&root, "t_1", || finish("0\n"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (status.state, status.hook, status.ended_at.as_deref()),
+            (
+                SessionState::Done(5),
+                HookStatus::Ok,
+                Some("2026-12-13T17:51:00Z")
+            )
+        );
+
+        // A hook record with no marker left to read (a truncated log): the
+        // command is over, so the task is not running.
+        fs::remove_file(dir.join("hook.status")).unwrap();
+        fs::write(dir.join("output.log"), "work\n").unwrap();
+        let status = inspect_task(&root, "t_1", || {
+            fs::write(dir.join("output.log"), "").unwrap();
+            fs::write(dir.join("hook.status"), "1\n").unwrap();
+            Ok(true)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (status.state, status.hook),
+            (SessionState::Ended, HookStatus::Failed)
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
