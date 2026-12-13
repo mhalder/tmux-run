@@ -1,17 +1,13 @@
 //! The completion scripts, run by the shells they are for. A test whose shell
 //! is not installed passes without checking anything, as the completions gate
-//! skips it.
+//! skips it. The scripts are compiled in rather than read from the source tree
+//! at run time, so a test binary built from another copy of the tree (as
+//! `cargo mutants` builds into a shared target directory) still checks these.
 
-use std::path::Path;
 use std::process::Command;
 
-fn script(name: &str) -> String {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("completions")
-        .join(name)
-        .display()
-        .to_string()
-}
+const BASH: &str = include_str!("../completions/tmux-run.bash");
+const FISH: &str = include_str!("../completions/tmux-run.fish");
 
 fn installed(shell: &str) -> bool {
     Command::new(shell)
@@ -27,11 +23,11 @@ fn bash(words: &[&str]) -> Vec<String> {
         .args([
             "--norc",
             "-c",
-            "source \"$1\"; shift; COMP_WORDS=(\"$@\"); COMP_CWORD=$((${#COMP_WORDS[@]} - 1)); \
+            "eval \"$1\"; shift; COMP_WORDS=(\"$@\"); COMP_CWORD=$((${#COMP_WORDS[@]} - 1)); \
              _tmux_run; printf '%s\\n' \"${COMPREPLY[@]}\"",
             "bash",
         ])
-        .arg(script("tmux-run.bash"))
+        .arg(BASH)
         .args(words)
         .output()
         .expect("failed to run bash");
@@ -50,8 +46,12 @@ fn bash(words: &[&str]) -> Vec<String> {
 /// Fish's candidates for the command line `line`, cursor at its end.
 fn fish(line: &str) -> Vec<String> {
     let output = Command::new("fish")
-        .args(["--no-config", "-c", "source $argv[1]; complete -C $argv[2]"])
-        .arg(script("tmux-run.fish"))
+        .args([
+            "--no-config",
+            "-c",
+            "printf '%s\\n' $argv[1] | source; complete -C $argv[2]",
+        ])
+        .arg(FISH)
         .arg(line)
         .output()
         .expect("failed to run fish");
