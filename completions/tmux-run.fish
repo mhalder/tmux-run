@@ -16,12 +16,43 @@ function __tmux_run_completion_shell
     __tmux_run_using completion; and test (count (commandline -opc)) -eq 2
 end
 
+# `tmux-run status --tag t -- <cmd>` starts a task named status. After
+# `status` and before any `--`: succeeds for `launch` while every word so far
+# is a launch option with its value, and for `query` while none is.
+function __tmux_run_status_as
+    __tmux_run_using status; or return 1
+    set -l rest (commandline -opc)[3..-1]
+    contains -- -- $rest; and return 1
+    set -l launching 1
+    set -l launched 0
+    set -l i 1
+    while test $i -le (count $rest)
+        if contains -- $rest[$i] --tag --on-exit
+            set launched 1
+            set i (math $i + 2)
+        else
+            set launching 0
+            set i (math $i + 1)
+        end
+    end
+    switch $argv[1]
+        case launch
+            test $launching -eq 1
+        case query
+            test $launched -eq 0
+    end
+end
+
 # After a task name and before `--`: the launch options.
 function __tmux_run_launching
     set -l words (commandline -opc)
     test (count $words) -ge 2; or return 1
     string match -q -- '-*' $words[2]; and return 1
-    contains -- $words[2] list show status wait clean rm completion __complete; and return 1
+    if test "$words[2]" = status
+        __tmux_run_status_as launch
+        return
+    end
+    contains -- $words[2] list show wait clean rm completion __complete; and return 1
     not contains -- -- $words[3..-1]
 end
 
@@ -50,8 +81,8 @@ complete -c tmux-run -n '__tmux_run_using show' -l lines -r -d 'Show the last N 
 complete -c tmux-run -n '__tmux_run_using show' -l json -d 'Print as JSON' -f
 complete -c tmux-run -n '__tmux_run_using show' -a '(tmux-run __complete sessions (commandline -ct))' -d 'Session name' -f
 
-complete -c tmux-run -n '__tmux_run_using status' -l json -d 'Print as one JSON object' -f
-complete -c tmux-run -n '__tmux_run_using status' -a '(tmux-run __complete sessions (commandline -ct))' -d 'Session name' -f
+complete -c tmux-run -n '__tmux_run_status_as query' -l json -d 'Print as one JSON object' -f
+complete -c tmux-run -n '__tmux_run_status_as query' -a '(tmux-run __complete sessions (commandline -ct))' -d 'Session name' -f
 
 complete -c tmux-run -n '__tmux_run_using clean' -l older-than -r -d 'Only remove tasks older than this many seconds' -f
 complete -c tmux-run -n '__tmux_run_using clean' -l dry-run -d 'Print what would be removed' -f

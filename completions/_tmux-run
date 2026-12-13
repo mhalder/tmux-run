@@ -29,9 +29,26 @@ _tmux-run() {
             compadd -a sessions
             ;;
         status)
-            compadd -- --json
-            sessions=("${(@f)$(tmux-run __complete sessions "${words[CURRENT]}" 2>/dev/null)}")
-            compadd -a sessions
+            # `status --tag t -- <cmd>` starts a task named status: launch
+            # options while every word so far is one with its value, the
+            # subcommand's words while none is, and nothing after `--`.
+            local launching=1 launched=0
+            for (( i = 3; i < CURRENT; i++ )); do
+                case "${words[i]}" in
+                    --) return ;;
+                    --tag|--on-exit) launched=1; (( i++ )) ;;
+                    *) launching=0 ;;
+                esac
+            done
+            if [[ "${words[CURRENT-1]}" == "--tag" || "${words[CURRENT-1]}" == "--on-exit" ]]; then
+                return
+            fi
+            (( launching )) && compadd -- --tag --on-exit
+            if (( ! launched )); then
+                compadd -- --json
+                sessions=("${(@f)$(tmux-run __complete sessions "${words[CURRENT]}" 2>/dev/null)}")
+                compadd -a sessions
+            fi
             ;;
         wait)
             if [[ "${words[CURRENT-1]}" == "--timeout" ]]; then

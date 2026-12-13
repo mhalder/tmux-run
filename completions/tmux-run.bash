@@ -42,9 +42,39 @@ _tmux_run() {
             COMPREPLY=( $(compgen -W "--lines --json $sessions" -- "$cur") )
             ;;
         status)
-            local sessions
-            sessions="$(tmux-run __complete sessions "$cur" 2>/dev/null)"
-            COMPREPLY=( $(compgen -W "--json $sessions" -- "$cur") )
+            # `status --tag t -- <cmd>` starts a task named status: launch
+            # options while every word so far is one with its value, the
+            # subcommand's words while none is, and nothing after `--`.
+            local launching=1 launched=0
+            for ((i = 2; i < COMP_CWORD; i++)); do
+                case "${COMP_WORDS[i]}" in
+                    --)
+                        COMPREPLY=()
+                        return
+                        ;;
+                    --tag|--on-exit)
+                        launched=1
+                        ((i++))
+                        ;;
+                    *)
+                        launching=0
+                        ;;
+                esac
+            done
+            if [[ "$prev" == "--tag" || "$prev" == "--on-exit" ]]; then
+                COMPREPLY=()
+                return
+            fi
+            local words=""
+            if ((launching)); then
+                words="$launch_options"
+            fi
+            if ((!launched)); then
+                local sessions
+                sessions="$(tmux-run __complete sessions "$cur" 2>/dev/null)"
+                words="$words --json $sessions"
+            fi
+            COMPREPLY=( $(compgen -W "$words" -- "$cur") )
             ;;
         wait)
             if [[ "$prev" == "--timeout" ]]; then
