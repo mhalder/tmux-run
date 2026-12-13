@@ -1337,11 +1337,19 @@ fn session_exists(session_name: &str) -> Result<bool, String> {
     Ok(live_sessions()?.contains(session_name))
 }
 
-/// What tmux prints, exiting 1, when no server is running: then no session is
-/// alive. `failed to connect` is older tmux; `error connecting` is the socket
-/// directory not existing yet.
-const NO_SERVER_MESSAGES: [&str; 3] =
-    ["no server running", "failed to connect", "error connecting"];
+/// Whether tmux's stderr, from an exit 1, says no server is running, so no
+/// session is alive. `failed to connect` is older tmux. `error connecting`
+/// counts only for a socket that is missing or refuses connections: any other
+/// reason, such as `Permission denied`, can hide a running server.
+fn means_no_server(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.contains("no server running")
+            || line.contains("failed to connect")
+            || (line.contains("error connecting")
+                && (line.contains("(No such file or directory)")
+                    || line.contains("(Connection refused)")))
+    })
+}
 
 /// The names of every live tmux session, from one `tmux list-sessions` call.
 fn live_sessions() -> Result<HashSet<String>, String> {
@@ -1367,11 +1375,7 @@ fn parse_live_sessions(
             .collect());
     }
     let stderr = String::from_utf8_lossy(stderr);
-    if code == Some(1)
-        && NO_SERVER_MESSAGES
-            .iter()
-            .any(|message| stderr.contains(message))
-    {
+    if code == Some(1) && means_no_server(&stderr) {
         return Ok(HashSet::new());
     }
     let status = code.map_or_else(
@@ -3387,6 +3391,7 @@ mod tests {
         for stderr in [
             "no server running on /tmp/tmux-1000/default\n",
             "error connecting to /tmp/tmux-1000/default (No such file or directory)\n",
+            "error connecting to /tmp/tmux-1000/default (Connection refused)\n",
             "failed to connect to server\n",
         ] {
             assert_eq!(
@@ -3402,6 +3407,17 @@ mod tests {
         let error = parse_live_sessions(Some(1), b"", b"unknown option -F\n").unwrap_err();
         assert!(error.contains("unknown option -F"), "{error}");
         assert!(error.contains("exit 1"), "{error}");
+
+        // A server may be running behind a socket this user cannot reach;
+        // only a missing or refusing socket means there is none.
+        for stderr in [
+            "error connecting to /tmp/tmux-1000/default (Permission denied)\n",
+            "error connecting to /tmp/tmux-1000/default (Too many open files)\n",
+            "error connecting to /tmp/tmux-1000/default\n",
+        ] {
+            let error = parse_live_sessions(Some(1), b"", stderr.as_bytes()).unwrap_err();
+            assert!(error.contains(stderr.trim()), "{error}");
+        }
 
         let error = parse_live_sessions(Some(2), b"", b"no server running on /x\n").unwrap_err();
         assert!(
