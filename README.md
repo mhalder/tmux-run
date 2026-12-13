@@ -168,7 +168,7 @@ tmux-run status --json build_1234-5678
 
 A field with no value is `null`; bytes that are not valid UTF-8 are shown as U+FFFD. A task started by a tmux-run that predates `meta.json` reports `null` for `task`, `cwd`, `argv`, `created_at` and `ended_at`, and `unknown` for `hook_status`; its state, exit status, tag and log are read as usual.
 
-Without `--json`, `status` prints one `key: value` line per field, keyed as in the JSON, escaped as `list` escapes a tag, and leaves out a field with no value; `argv` is shell-quoted. It exits 0 when the task has state, 3 when it has none, and 2 on a usage error, a tmux failure, or a damaged `meta.json` or `hook.status`.
+Without `--json`, `status` prints one `key: value` line per field, keyed as in the JSON, escaped as `list` escapes a tag, and leaves out a field with no value; `argv` is shell-quoted. It exits 0 when the task has state, 3 when it has none, and 2 on a usage error, a tmux failure, a damaged `hook.status`, or a `meta.json` that is damaged or does not describe the task: one whose `session` is another task's, or that lacks a schema-1 field or holds one of the wrong type. Keys schema 1 does not define are ignored.
 
 ## Cleanup
 
