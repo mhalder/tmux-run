@@ -833,10 +833,11 @@ fn readme_hook_example_handles_an_apostrophe_in_the_working_directory() {
     assert_eq!(written, format!("{}\n0\n", work.display()));
 }
 
-/// A stand-in for tmux on `PATH`. `new-session` copies the task's `tag` file,
-/// as it is at that moment, to `$TAG_AT_START` and succeeds without running
-/// anything; every other tmux command answers as tmux does with no server
-/// running, so no session is ever alive.
+/// A stand-in for tmux on `PATH`. `new-session` copies the task's `tag` and
+/// `meta.json` files, as they are at that moment, to `$TAG_AT_START` and
+/// `$META_AT_START`, and succeeds without running anything; every other tmux
+/// command answers as tmux does with no server running, so no session is ever
+/// alive.
 fn fake_tmux_path(dir: &Path) -> std::ffi::OsString {
     use std::os::unix::fs::PermissionsExt;
 
@@ -848,6 +849,7 @@ fn fake_tmux_path(dir: &Path) -> std::ffi::OsString {
         "#!/bin/sh\n\
          if [ \"$1\" = new-session ]; then\n\
          \x20 cp \"$XDG_STATE_HOME/tmux-run/$4/tag\" \"$TAG_AT_START\" 2>/dev/null\n\
+         \x20 cp \"$XDG_STATE_HOME/tmux-run/$4/meta.json\" \"$META_AT_START\" 2>/dev/null\n\
          \x20 exit 0\n\
          fi\n\
          echo 'no server running on /tmp/fake/default' >&2\n\
@@ -1089,7 +1091,13 @@ impl Scripted {
     }
 
     fn run(&self, list_mode: &str, args: &[&str]) -> std::process::Output {
+        self.run_from(Path::new(env!("CARGO_MANIFEST_DIR")), list_mode, args)
+    }
+
+    /// `run`, with `cwd` as the working directory.
+    fn run_from(&self, cwd: &Path, list_mode: &str, args: &[&str]) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_tmux-run"))
+            .current_dir(cwd)
             .env_remove("TMUX_RUN_TAG")
             .env("TMUX_RUN_STATE_DIR", self.state())
             .env("XDG_STATE_HOME", self.dir.join("xdg-must-stay-empty"))
@@ -1220,6 +1228,8 @@ fn a_tmux_failure_is_an_error_not_an_ended_task() {
         &["list"][..],
         &["list", "--json"],
         &["show", "a_1-1"],
+        &["status", "a_1-1"],
+        &["status", "--json", "a_1-1"],
         &["clean"],
         &["clean", "--dry-run"],
         &["rm", "a_1-1"],
@@ -1248,7 +1258,12 @@ fn a_missing_tmux_binary_is_an_error_not_an_ended_task() {
     let empty_bin = fake.dir.join("empty-bin");
     std::fs::create_dir_all(&empty_bin).unwrap();
 
-    for args in [&["list"][..], &["show", "a_1-1"], &["clean"]] {
+    for args in [
+        &["list"][..],
+        &["show", "a_1-1"],
+        &["status", "a_1-1", "--json"],
+        &["clean"],
+    ] {
         let output = Command::new(env!("CARGO_BIN_EXE_tmux-run"))
             .env("TMUX_RUN_STATE_DIR", fake.state())
             .env("PATH", &empty_bin)
@@ -1430,4 +1445,420 @@ fn rm_force_tolerates_a_session_that_exited_before_the_kill() {
         ]
     );
     assert!(!kept);
+}
+
+/// `value` as a JSON string literal, for the characters these tests use.
+fn jstr(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Whether `value` is an RFC 3339 UTC timestamp to the second, as tmux-run
+/// writes them: `YYYY-MM-DDTHH:MM:SSZ`.
+fn is_utc_timestamp(value: &[u8]) -> bool {
+    value.len() == 20
+        && value.iter().enumerate().all(|(at, byte)| match at {
+            4 | 7 => *byte == b'-',
+            10 => *byte == b'T',
+            13 | 16 => *byte == b':',
+            19 => *byte == b'Z',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+/// `text` with the timestamp after each of `needles` checked and replaced by
+/// `<ts>`, so output that carries the current time compares exactly.
+fn mask_timestamps(text: &str, needles: &[&str]) -> String {
+    let mut out = text.to_string();
+    for needle in needles {
+        let start = out
+            .find(needle)
+            .unwrap_or_else(|| panic!("no `{needle}` in {text}"))
+            + needle.len();
+        let value = out.as_bytes().get(start..start + 20).unwrap_or_default();
+        assert!(is_utc_timestamp(value), "`{needle}` in {text}");
+        out.replace_range(start..start + 20, "<ts>");
+    }
+    out
+}
+
+fn stdout_of(output: &std::process::Output) -> String {
+    assert!(
+        output.status.success(),
+        "exit {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn meta_json_is_written_atomically_before_the_session_starts() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let state_dir = std::env::temp_dir().join(format!("tmux-run-cli-test-{}", unique_suffix()));
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let path = fake_tmux_path(&state_dir);
+    let at_start = state_dir.join("meta-at-start");
+    let cwd = state_dir.join("it's \"q\" \\ dir\nx");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let bin = env!("CARGO_BIN_EXE_tmux-run");
+
+    let start = Command::new(bin)
+        .current_dir(&cwd)
+        .env_remove("TMUX_RUN_STATE_DIR")
+        .env_remove("TAG_AT_START")
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("PATH", &path)
+        .env("META_AT_START", &at_start)
+        .env("TMUX_RUN_TAG", OsStr::from_bytes(b"pi:\"q\"\t\\\xff"))
+        .args([
+            "cli meta",
+            "--on-exit",
+            "true",
+            "--",
+            "printf",
+            "a\"b\\c\nd",
+        ])
+        .arg(OsStr::from_bytes(b"\xfe'"))
+        .output()
+        .expect("failed to run tmux-run");
+    let session = session_name_from(&start.stdout);
+    let dir = state_dir.join("tmux-run").join(&session);
+    let seen_at_start = std::fs::read_to_string(&at_start);
+    let stored = std::fs::read_to_string(dir.join("meta.json"));
+    let leftover = dir_contents(&dir);
+    let status = Command::new(bin)
+        .env_remove("TMUX_RUN_STATE_DIR")
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("PATH", &path)
+        .args(["status", "--json", &session])
+        .output()
+        .expect("failed to run tmux-run status");
+    let _ = std::fs::remove_dir_all(&state_dir);
+
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let expected = format!(
+        "{{\"schema\":1,\"session\":\"{session}\",\"task\":\"cli meta\",\"tag\":\"pi:\\\"q\\\"\\t\\\\\u{fffd}\",\"cwd\":{},\"argv\":[\"printf\",\"a\\\"b\\\\c\\nd\",\"\u{fffd}'\"],\"created_at\":\"<ts>\",\"has_hook\":true}}\n",
+        jstr(&cwd.display().to_string()),
+    );
+    let seen_at_start = seen_at_start.expect("meta.json exists when tmux creates the session");
+    assert_eq!(
+        mask_timestamps(&seen_at_start, &["\"created_at\":\""]),
+        expected
+    );
+    assert_eq!(stored.ok().as_deref(), Some(seen_at_start.as_str()));
+    assert!(!leftover.contains("meta.json.tmp"), "{leftover}");
+
+    let log = dir.join("output.log");
+    let hook_log = dir.join("hook.log");
+    assert_eq!(
+        mask_timestamps(&stdout_of(&status), &["\"created_at\":\""]),
+        format!(
+            "{{\"session\":\"{session}\",\"task\":\"cli meta\",\"state\":\"ended\",\"exit_status\":null,\"tag\":\"pi:\\\"q\\\"\\t\\\\\u{fffd}\",\"cwd\":{},\"argv\":[\"printf\",\"a\\\"b\\\\c\\nd\",\"\u{fffd}'\"],\"created_at\":\"<ts>\",\"ended_at\":null,\"hook_status\":\"unknown\",\"log_present\":true,\"log\":{},\"hook_log\":{}}}\n",
+            jstr(&cwd.display().to_string()),
+            jstr(&log.display().to_string()),
+            jstr(&hook_log.display().to_string()),
+        ),
+        "the session died before its hook recorded anything"
+    );
+}
+
+#[test]
+fn status_follows_a_task_from_running_through_its_hook() {
+    let fake = Scripted::new();
+    let start = fake.run(
+        "live",
+        &[
+            "cli-status",
+            "--tag",
+            "pi:1",
+            "--on-exit",
+            "notify",
+            "--",
+            "bash",
+            "-c",
+            "exit 3",
+        ],
+    );
+    let session = session_name_from(&stdout_of(&start).into_bytes());
+    let dir = fake.state().join(&session);
+    let log = dir.join("output.log");
+    let cwd = jstr(env!("CARGO_MANIFEST_DIR"));
+    let expect = |state: &str, exit_status: &str, ended_at: &str, hook: &str| {
+        format!(
+            "{{\"session\":\"{session}\",\"task\":\"cli-status\",\"state\":\"{state}\",\"exit_status\":{exit_status},\"tag\":\"pi:1\",\"cwd\":{cwd},\"argv\":[\"bash\",\"-c\",\"exit 3\"],\"created_at\":\"<ts>\",\"ended_at\":{ended_at},\"hook_status\":\"{hook}\",\"log_present\":true,\"log\":{},\"hook_log\":{}}}\n",
+            jstr(&log.display().to_string()),
+            jstr(&dir.join("hook.log").display().to_string()),
+        )
+    };
+    let status = |mode: &str| {
+        mask_timestamps(
+            &stdout_of(&fake.run(mode, &["status", "--json", &session])),
+            &["\"created_at\":\""],
+        )
+    };
+    let ended_at = "\"2026-12-13T17:50:00Z\"";
+
+    std::fs::write(fake.dir.join("live"), format!("{session}\n")).unwrap();
+    assert_eq!(status("live"), expect("running", "null", "null", "pending"));
+
+    // The marker is written while the hook still runs in the live session.
+    std::fs::write(&log, "work\n__DONE__:3\n").unwrap();
+    std::fs::write(dir.join("ended_at"), "2026-12-13T17:50:00Z\n").unwrap();
+    assert_eq!(status("live"), expect("done", "3", ended_at, "pending"));
+
+    // Telling a pending hook from a dead one needs tmux; a tmux failure is an
+    // error, not a guess.
+    let failed = fake.run("fail", &["status", "--json", &session]);
+    assert_eq!(failed.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("fake tmux exploded"));
+    assert!(failed.stdout.is_empty());
+
+    std::fs::write(fake.dir.join("live"), "").unwrap();
+    assert_eq!(status("live"), expect("done", "3", ended_at, "unknown"));
+
+    let calls_before = fake.calls().len();
+    std::fs::write(dir.join("hook.status"), "0\n").unwrap();
+    assert_eq!(status("fail"), expect("done", "3", ended_at, "ok"));
+    std::fs::write(dir.join("hook.status"), "4\n").unwrap();
+    assert_eq!(status("fail"), expect("done", "3", ended_at, "failed"));
+    assert_eq!(
+        fake.calls().len(),
+        calls_before,
+        "a recorded hook outcome needs no tmux"
+    );
+
+    let human = stdout_of(&fake.run("fail", &["status", &session]));
+    assert_eq!(
+        mask_timestamps(&human, &["created_at: "]),
+        format!(
+            "session: {session}\ntask: cli-status\nstate: done\nexit_status: 3\ntag: pi:1\ncwd: {}\nargv: 'bash' '-c' 'exit 3'\ncreated_at: <ts>\nended_at: 2026-12-13T17:50:00Z\nhook_status: failed\nlog_present: true\nlog: {}\nhook_log: {}\n",
+            env!("CARGO_MANIFEST_DIR"),
+            log.display(),
+            dir.join("hook.log").display(),
+        )
+    );
+}
+
+#[test]
+fn status_reports_no_hook_an_ended_task_and_a_missing_log() {
+    let fake = Scripted::new();
+    let start = fake.run("none", &["cli-plain", "--", "true"]);
+    let session = session_name_from(&stdout_of(&start).into_bytes());
+    let dir = fake.state().join(&session);
+    let log = dir.join("output.log");
+    let expect = |log_present: bool| {
+        format!(
+            "{{\"session\":\"{session}\",\"task\":\"cli-plain\",\"state\":\"ended\",\"exit_status\":null,\"tag\":null,\"cwd\":{},\"argv\":[\"true\"],\"created_at\":\"<ts>\",\"ended_at\":null,\"hook_status\":\"none\",\"log_present\":{log_present},\"log\":{},\"hook_log\":null}}\n",
+            jstr(env!("CARGO_MANIFEST_DIR")),
+            jstr(&log.display().to_string()),
+        )
+    };
+    let status = |args: &[&str], needle: &str| {
+        mask_timestamps(&stdout_of(&fake.run("none", args)), &[needle])
+    };
+
+    assert_eq!(
+        status(&["status", "--json", &session], "\"created_at\":\""),
+        expect(true)
+    );
+    assert_eq!(
+        status(&["status", &session], "created_at: "),
+        format!(
+            "session: {session}\ntask: cli-plain\nstate: ended\ncwd: {}\nargv: 'true'\ncreated_at: <ts>\nhook_status: none\nlog_present: true\nlog: {}\n",
+            env!("CARGO_MANIFEST_DIR"),
+            log.display(),
+        )
+    );
+
+    std::fs::remove_file(&log).unwrap();
+    assert_eq!(
+        status(&["status", &session, "--json"], "\"created_at\":\""),
+        expect(false)
+    );
+}
+
+#[test]
+fn status_reads_a_legacy_task_without_meta_json() {
+    let fake = Scripted::new();
+    fake.task("old_1-1", "work\n__DONE__:2\n", Some("t\tx"));
+    fake.task("old_2-2", "work\n", None);
+    std::fs::write(fake.dir.join("live"), "old_2-2\n").unwrap();
+    let log = |name: &str| fake.state().join(name).join("output.log");
+
+    let done = fake.run("fail", &["status", "--json", "old_1-1"]);
+    assert_eq!(
+        stdout_of(&done),
+        format!(
+            "{{\"session\":\"old_1-1\",\"task\":null,\"state\":\"done\",\"exit_status\":2,\"tag\":\"t\\tx\",\"cwd\":null,\"argv\":null,\"created_at\":null,\"ended_at\":null,\"hook_status\":\"unknown\",\"log_present\":true,\"log\":{},\"hook_log\":null}}\n",
+            jstr(&log("old_1-1").display().to_string()),
+        )
+    );
+    assert_eq!(fake.calls(), Vec::<String>::new(), "a marker needs no tmux");
+    assert_eq!(
+        stdout_of(&fake.run("fail", &["status", "old_1-1"])),
+        format!(
+            "session: old_1-1\nstate: done\nexit_status: 2\ntag: t\\tx\nhook_status: unknown\nlog_present: true\nlog: {}\n",
+            log("old_1-1").display()
+        )
+    );
+
+    assert_eq!(
+        stdout_of(&fake.run("live", &["status", "--json", "old_2-2"])),
+        format!(
+            "{{\"session\":\"old_2-2\",\"task\":null,\"state\":\"running\",\"exit_status\":null,\"tag\":null,\"cwd\":null,\"argv\":null,\"created_at\":null,\"ended_at\":null,\"hook_status\":\"unknown\",\"log_present\":true,\"log\":{},\"hook_log\":null}}\n",
+            jstr(&log("old_2-2").display().to_string()),
+        )
+    );
+    assert_eq!(
+        fake.calls(),
+        ["list-sessions -F #{session_name}"],
+        "one liveness query for one session"
+    );
+}
+
+#[test]
+fn status_refuses_a_missing_session_and_an_invalid_name() {
+    let fake = Scripted::new();
+    fake.task("a_1-1", "__DONE__:0\n", None);
+
+    let missing = fake.run("fail", &["status", "gone_1-1"]);
+    assert_eq!(missing.status.code(), Some(3));
+    assert!(missing.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("error: no state for gone_1-1"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    for args in [
+        &["status", "../a_1-1"][..],
+        &["status", "--json", ".."],
+        &["status", "a_1-1/../a_1-1"],
+        &["status"],
+        &["status", "--json"],
+        &["status", "a_1-1", "a_1-1"],
+        &["status", "a_1-1", "--bogus"],
+    ] {
+        let output = fake.run("fail", args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    assert!(
+        String::from_utf8_lossy(&fake.run("fail", &["status", "../a_1-1"]).stderr)
+            .contains("invalid session name: ../a_1-1")
+    );
+    assert_eq!(fake.calls(), Vec::<String>::new(), "nothing asked tmux");
+}
+
+#[test]
+fn status_reports_hook_outcomes_from_real_sessions() {
+    let _tmux_guard = TMUX_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(state_dir) = prepare_state_dir() else {
+        return;
+    };
+    let socket_dir = prepare_socket_dir();
+    let release = state_dir.join("release");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tmux-run"))
+            .env_remove("TMUX_RUN_TAG")
+            .env_remove("TMUX_RUN_STATE_DIR")
+            .env("XDG_STATE_HOME", &state_dir)
+            .env("TMUX_TMPDIR", &socket_dir)
+            .args(args)
+            .output()
+            .expect("failed to run tmux-run")
+    };
+    let field = |json: &str, key: &str| -> String {
+        let needle = format!("\"{key}\":");
+        let start = json.find(&needle).expect(key) + needle.len();
+        json[start..]
+            .split([',', '}'])
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    };
+    // The hook runs after the marker, so its outcome may land after wait.
+    let settled = |session: &str| -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let json = stdout_of(&run(&["status", "--json", session]));
+            if field(&json, "hook_status") != "\"pending\"" {
+                break json;
+            }
+            assert!(std::time::Instant::now() < deadline, "{json}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+
+    let blocked = format!(
+        "while [ ! -e '{}' ]; do sleep 0.05; done; exit 6",
+        release.display()
+    );
+    let mut sessions = Vec::new();
+    for (hook, command) in [
+        (Some("true"), "exit 0"),
+        (Some("exit 4"), "exit 1"),
+        (None, "exit 2"),
+        (Some("true"), blocked.as_str()),
+    ] {
+        let mut args = vec!["cli-e2e-status"];
+        if let Some(hook) = hook {
+            args.extend(["--on-exit", hook]);
+        }
+        args.extend(["--", "bash", "-c", command]);
+        sessions.push(session_name_from(&stdout_of(&run(&args)).into_bytes()));
+    }
+
+    let running = stdout_of(&run(&["status", "--json", &sessions[3]]));
+    std::fs::write(&release, b"").unwrap();
+    let mut settled_json = Vec::new();
+    for session in &sessions {
+        let wait = run(&["wait", session, "--timeout", "30"]);
+        assert!(wait.status.code().is_some(), "{session}");
+        settled_json.push(settled(session));
+    }
+
+    for session in &sessions {
+        let _ = Command::new("tmux")
+            .env("TMUX_TMPDIR", &socket_dir)
+            .args(["kill-session", "-t", session])
+            .output();
+    }
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let _ = std::fs::remove_dir_all(&socket_dir);
+
+    assert_eq!(field(&running, "state"), "\"running\"", "{running}");
+    assert_eq!(field(&running, "hook_status"), "\"pending\"", "{running}");
+    assert_eq!(field(&running, "ended_at"), "null", "{running}");
+    for (json, (exit_status, hook)) in settled_json.iter().zip([
+        ("0", "\"ok\""),
+        ("1", "\"failed\""),
+        ("2", "\"none\""),
+        ("6", "\"ok\""),
+    ]) {
+        assert_eq!(field(json, "state"), "\"done\"", "{json}");
+        assert_eq!(field(json, "exit_status"), exit_status, "{json}");
+        assert_eq!(field(json, "hook_status"), hook, "{json}");
+        mask_timestamps(json, &["\"created_at\":\"", "\"ended_at\":\""]);
+    }
 }

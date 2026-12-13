@@ -21,6 +21,9 @@ const TAG_ENV: &str = "TMUX_RUN_TAG";
 /// The state root itself, ahead of every other location; lets a harness
 /// isolate state without setting `XDG_STATE_HOME` for its children.
 const STATE_DIR_ENV: &str = "TMUX_RUN_STATE_DIR";
+/// The version of `meta.json`'s layout; a reader ignores fields it does not
+/// know and refuses a schema it does not.
+const META_SCHEMA: u32 = 1;
 
 /// Makes every suffix unique within this process, whatever the clock reports.
 static SUFFIX_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -34,6 +37,7 @@ const HELP: &str =
        tmux-run wait <session-name> [--timeout <seconds>]
        tmux-run list [--json] [--tag <tag> | --tag-prefix <prefix>]
        tmux-run show <session-name> [--lines <n>] [--json]
+       tmux-run status [--json] <session-name>
        tmux-run clean [--older-than <seconds>] [--dry-run]
        tmux-run rm <session-name> [--force]
        tmux-run completion <bash|zsh|fish> [--install] [--check]
@@ -70,6 +74,10 @@ Show subcommand:
   tmux-run show <session-name> --lines <n>      Show the last <n> log lines (default 40)
   tmux-run show <session-name> --json           Print the session state and log tail as JSON
 
+Status subcommand:
+  tmux-run status <session-name>          Show one task's state, launch metadata and hook outcome
+  tmux-run status --json <session-name>   Print the same as one JSON object
+
 Clean subcommand:
   tmux-run clean                        Remove state for every finished task (done or ended)
   tmux-run clean --older-than <secs>    Only remove finished tasks older than this
@@ -94,7 +102,7 @@ Exit status:
   <status>    status recorded in the completion marker (wait only)
   124         --timeout elapsed
   3           session ended or never existed without a marker, or no log for a session (show);
-              rm found no state, or a running task without --force
+              no state for a session (status, rm), or a running task without --force (rm)
   2           usage error, or tmux failed (other than no server running)
   1           --check found the installed file missing or stale
 
@@ -108,6 +116,7 @@ Examples:
   tmux-run list --tag-prefix pi:
   tmux-run show build_1234-5678
   tmux-run show build_1234-5678 --lines 20 --json
+  tmux-run status --json build_1234-5678
   tmux-run clean --dry-run
   tmux-run clean --older-than 86400
   tmux-run rm build_1234-5678 --force
@@ -123,6 +132,7 @@ enum CliAction {
     Wait(WaitCli),
     List(ListCli),
     Show(ShowCli),
+    Status(StatusCli),
     Clean(CleanCli),
     Rm(RmCli),
     Completion(CompletionCli),
@@ -137,13 +147,14 @@ struct Cli {
     tag: Option<OsString>,
 }
 
-/// A shell command run once the task's marker is written, and where its
-/// output goes. See `render_script`.
+/// A shell command run once the task's marker is written, where its output
+/// goes, and where its exit status is recorded. See `render_script`.
 struct Hook<'a> {
     command: &'a OsStr,
     session: &'a str,
     log: &'a Path,
     hook_log: &'a Path,
+    status_file: &'a Path,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -180,6 +191,12 @@ impl TagFilter {
 struct ShowCli {
     session_name: String,
     lines: u64,
+    json: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StatusCli {
+    session_name: String,
     json: bool,
 }
 
@@ -264,7 +281,10 @@ struct RuntimePaths {
     script_path: PathBuf,
     log_path: PathBuf,
     hook_log_path: PathBuf,
+    hook_status_path: PathBuf,
+    ended_at_path: PathBuf,
     tag_path: PathBuf,
+    meta_path: PathBuf,
 }
 
 fn main() {
@@ -278,6 +298,7 @@ fn main() {
             eprintln!("       tmux-run wait <session-name> [--timeout <seconds>]");
             eprintln!("       tmux-run list [--json] [--tag <tag> | --tag-prefix <prefix>]");
             eprintln!("       tmux-run show <session-name> [--lines <n>] [--json]");
+            eprintln!("       tmux-run status [--json] <session-name>");
             eprintln!("       tmux-run clean [--older-than <seconds>] [--dry-run]");
             eprintln!("       tmux-run rm <session-name> [--force]");
             process::exit(2);
@@ -303,6 +324,7 @@ fn run() -> Result<i32, String> {
         CliAction::Wait(wait) => run_wait(&wait),
         CliAction::List(list) => run_list(&list),
         CliAction::Show(show) => run_show(&show),
+        CliAction::Status(status) => run_status(&status),
         CliAction::Clean(clean) => run_clean(&clean),
         CliAction::Rm(rm) => run_rm(&rm),
         CliAction::Completion(completion) => run_completion(&completion),
@@ -528,6 +550,348 @@ fn show_text_header(name: &str, state: SessionState, log: &Path, tag: Option<&st
     header
 }
 
+fn run_status(cli: &StatusCli) -> Result<i32, String> {
+    let name = &cli.session_name;
+    let Some(status) = inspect_task(&state_root(), name, || session_exists(name))? else {
+        eprintln!("error: no state for {name}");
+        return Ok(3);
+    };
+    if cli.json {
+        println!("{}", status_json_object(name, &status));
+    } else {
+        print!("{}", status_text(name, &status));
+    }
+    Ok(0)
+}
+
+/// What `status` reports about one task.
+#[derive(Debug, PartialEq)]
+struct TaskStatus {
+    state: SessionState,
+    /// `None` for a task started before tmux-run wrote `meta.json`.
+    meta: Option<Meta>,
+    tag: Option<String>,
+    ended_at: Option<String>,
+    hook: HookStatus,
+    log: PathBuf,
+    log_present: bool,
+    hook_log: Option<PathBuf>,
+}
+
+/// Where a task's `--on-exit` hook stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookStatus {
+    /// The task has no hook.
+    None,
+    /// The hook has not finished: the command or the hook is still running.
+    Pending,
+    Ok,
+    Failed,
+    /// Nothing says: a task from before `meta.json`, or one whose session
+    /// ended before its hook recorded an outcome.
+    Unknown,
+}
+
+impl HookStatus {
+    fn from_code(code: u8) -> Self {
+        if code == 0 {
+            HookStatus::Ok
+        } else {
+            HookStatus::Failed
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            HookStatus::None => "none",
+            HookStatus::Pending => "pending",
+            HookStatus::Ok => "ok",
+            HookStatus::Failed => "failed",
+            HookStatus::Unknown => "unknown",
+        }
+    }
+}
+
+/// One task's status from its state directory under `root`, or `None` when it
+/// has no state. Only that directory is read. `alive` is asked at most once,
+/// and only when the answer matters: the task has no marker, or it has a hook
+/// that has recorded no outcome. A tmux failure is an error, never a dead
+/// session. As in `list_entries`, asking takes time, so a record that says the
+/// task or its hook finished is read again before trusting a dead session.
+fn inspect_task(
+    root: &Path,
+    name: &str,
+    alive: impl FnOnce() -> Result<bool, String>,
+) -> Result<Option<TaskStatus>, String> {
+    let dir = root.join(name);
+    // The directory is created before tmux starts, so it is the existence
+    // check, as in `rm`; `output.log` is created once tmux has started.
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let meta = read_meta(&dir)?;
+    let tag = read_tag(&dir)?;
+    let log = dir.join("output.log");
+    let hook_status_path = dir.join("hook.status");
+
+    let mut alive = Some(alive);
+    let mut known = None;
+    let mut is_alive = || -> Result<bool, String> {
+        if let Some(answer) = known {
+            return Ok(answer);
+        }
+        let ask = alive.take().ok_or("tmux was already asked")?;
+        let answer = ask()?;
+        known = Some(answer);
+        Ok(answer)
+    };
+
+    let state = match read_done_marker(&log)? {
+        Some(status) => SessionState::Done(status),
+        None if is_alive()? => SessionState::Running,
+        None => read_done_marker(&log)?.map_or(SessionState::Ended, SessionState::Done),
+    };
+    let has_hook = meta.as_ref().and_then(|meta| meta.has_hook);
+    let hook = match has_hook {
+        None => HookStatus::Unknown,
+        Some(false) => HookStatus::None,
+        Some(true) => match read_hook_status(&hook_status_path)? {
+            Some(code) => HookStatus::from_code(code),
+            // The marker precedes the hook, so a live session with a marker
+            // is a hook still running.
+            None if is_alive()? => HookStatus::Pending,
+            None => read_hook_status(&hook_status_path)?
+                .map_or(HookStatus::Unknown, HookStatus::from_code),
+        },
+    };
+    // Read after the marker: the wrapper writes `ended_at` before it, so a
+    // task seen done has its end time.
+    let ended_at = read_ended_at(&dir)?;
+    let log_present = log.is_file();
+    // Removed while it was read (a concurrent `rm` or `clean`): no state.
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let hook_log = dir.join("hook.log");
+    let hook_log =
+        (has_hook == Some(true) || (meta.is_none() && hook_log.is_file())).then_some(hook_log);
+
+    Ok(Some(TaskStatus {
+        state,
+        meta,
+        tag,
+        ended_at,
+        hook,
+        log,
+        log_present,
+        hook_log,
+    }))
+}
+
+/// The hook's exit status the wrapper recorded in `hook.status`, or `None`
+/// before it has.
+fn read_hook_status(path: &Path) -> Result<Option<u8>, String> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            text.trim()
+                .parse()
+                .map(Some)
+                .map_err(|_| format!("invalid {}: {:?}", path.display(), text))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("failed to read {}: {err}", path.display())),
+    }
+}
+
+/// When the command ended, as the wrapper recorded it in `ended_at`.
+fn read_ended_at(dir: &Path) -> Result<Option<String>, String> {
+    let path = dir.join("ended_at");
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let text = text.trim();
+            Ok((!text.is_empty()).then(|| text.to_string()))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("failed to read {}: {err}", path.display())),
+    }
+}
+
+fn json_or_null(value: Option<&str>) -> String {
+    value.map_or_else(|| "null".to_string(), json_string)
+}
+
+fn status_json_object(name: &str, status: &TaskStatus) -> String {
+    let meta = status.meta.as_ref();
+    let argv = meta.and_then(|meta| meta.argv.as_ref()).map_or_else(
+        || "null".to_string(),
+        |argv| {
+            let items: Vec<String> = argv.iter().map(|arg| json_string(arg)).collect();
+            format!("[{}]", items.join(","))
+        },
+    );
+    format!(
+        "{{\"session\":{},\"task\":{},\"state\":{},\"exit_status\":{},\"tag\":{},\"cwd\":{},\"argv\":{},\"created_at\":{},\"ended_at\":{},\"hook_status\":{},\"log_present\":{},\"log\":{},\"hook_log\":{}}}",
+        json_string(name),
+        json_or_null(meta.and_then(|meta| meta.task.as_deref())),
+        json_string(status.state.state_word()),
+        json_status(status.state.status()),
+        json_or_null(status.tag.as_deref()),
+        json_or_null(meta.and_then(|meta| meta.cwd.as_deref())),
+        argv,
+        json_or_null(meta.and_then(|meta| meta.created_at.as_deref())),
+        json_or_null(status.ended_at.as_deref()),
+        json_string(status.hook.word()),
+        status.log_present,
+        json_string(&status.log.display().to_string()),
+        json_or_null(
+            status
+                .hook_log
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .as_deref()
+        ),
+    )
+}
+
+/// `status`'s text form: one `key: value` line per field, keyed as in the
+/// JSON, each value escaped with `text_field` so it stays on its line. A field
+/// with no value has no line.
+fn status_text(name: &str, status: &TaskStatus) -> String {
+    let meta = status.meta.as_ref();
+    let argv = meta.and_then(|meta| meta.argv.as_ref()).map(|argv| {
+        argv.iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let fields = [
+        ("session", Some(name.to_string())),
+        ("task", meta.and_then(|meta| meta.task.clone())),
+        ("state", Some(status.state.state_word().to_string())),
+        (
+            "exit_status",
+            status.state.status().map(|code| code.to_string()),
+        ),
+        ("tag", status.tag.clone()),
+        ("cwd", meta.and_then(|meta| meta.cwd.clone())),
+        ("argv", argv),
+        ("created_at", meta.and_then(|meta| meta.created_at.clone())),
+        ("ended_at", status.ended_at.clone()),
+        ("hook_status", Some(status.hook.word().to_string())),
+        ("log_present", Some(status.log_present.to_string())),
+        ("log", Some(status.log.display().to_string())),
+        (
+            "hook_log",
+            status
+                .hook_log
+                .as_ref()
+                .map(|path| path.display().to_string()),
+        ),
+    ];
+    let mut text = String::new();
+    for (key, value) in fields {
+        if let Some(value) = value {
+            text.push_str(&format!("{key}: {}\n", text_field(&value)));
+        }
+    }
+    text
+}
+
+/// What `meta.json` records about a task as it starts.
+struct LaunchMeta<'a> {
+    session: &'a str,
+    task: &'a str,
+    tag: Option<&'a OsStr>,
+    cwd: &'a Path,
+    argv: &'a [OsString],
+    created_at: &'a str,
+    has_hook: bool,
+}
+
+/// `meta.json`: one JSON object and a newline. Bytes that are not valid UTF-8
+/// are stored as U+FFFD; `run.sh` and `tag` keep the exact bytes.
+fn meta_json(meta: &LaunchMeta) -> String {
+    let lossy = |bytes: &[u8]| json_string(&String::from_utf8_lossy(bytes));
+    let argv: Vec<String> = meta.argv.iter().map(|arg| lossy(arg.as_bytes())).collect();
+    format!(
+        "{{\"schema\":{META_SCHEMA},\"session\":{},\"task\":{},\"tag\":{},\"cwd\":{},\"argv\":[{}],\"created_at\":{},\"has_hook\":{}}}\n",
+        json_string(meta.session),
+        json_string(meta.task),
+        meta.tag
+            .map_or_else(|| "null".to_string(), |tag| lossy(tag.as_bytes())),
+        lossy(meta.cwd.as_os_str().as_bytes()),
+        argv.join(","),
+        json_string(meta.created_at),
+        meta.has_hook,
+    )
+}
+
+/// The fields of `meta.json` that `status` reports. A field that is missing
+/// or of the wrong type is `None`; the tag is read from `tag`, which `list` and
+/// `show` read too.
+#[derive(Debug, Default, PartialEq)]
+struct Meta {
+    task: Option<String>,
+    cwd: Option<String>,
+    argv: Option<Vec<String>>,
+    created_at: Option<String>,
+    has_hook: Option<bool>,
+}
+
+/// The launch record in `dir/meta.json`, or `None` for a task started before
+/// tmux-run wrote one. It is written whole by a rename, so a file that does
+/// not parse is damaged rather than half-written, and is an error.
+fn read_meta(dir: &Path) -> Result<Option<Meta>, String> {
+    let path = dir.join("meta.json");
+    match fs::read(&path) {
+        Ok(bytes) => parse_meta(&bytes)
+            .map(Some)
+            .map_err(|err| format!("invalid {}: {err}", path.display())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("failed to read {}: {err}", path.display())),
+    }
+}
+
+fn parse_meta(bytes: &[u8]) -> Result<Meta, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())?;
+    let json = parse_json(text)?;
+    if !matches!(json, Json::Object(_)) {
+        return Err("not a JSON object".to_string());
+    }
+    match json.get("schema") {
+        Some(Json::Number(schema)) if *schema == META_SCHEMA.to_string() => {}
+        Some(Json::Number(schema)) => return Err(format!("unsupported schema {schema}")),
+        _ => return Err("no schema".to_string()),
+    }
+    let string = |key: &str| match json.get(key) {
+        Some(Json::String(value)) => Some(value.clone()),
+        _ => None,
+    };
+    let argv = match json.get("argv") {
+        Some(Json::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Json::String(arg) => Some(arg.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    };
+    let has_hook = match json.get("has_hook") {
+        Some(Json::Bool(has_hook)) => Some(*has_hook),
+        _ => None,
+    };
+    Ok(Meta {
+        task: string("task"),
+        cwd: string("cwd"),
+        argv,
+        created_at: string("created_at"),
+        has_hook,
+    })
+}
+
 /// The tag a task starts with: `--tag`, else `TMUX_RUN_TAG`.
 fn launch_tag(flag: Option<OsString>, env: Option<OsString>) -> Option<OsString> {
     flag.or_else(|| task_tag(env))
@@ -697,6 +1061,9 @@ fn is_older_than(path: &Path, age: Duration, now: SystemTime) -> bool {
 }
 
 fn start_task(cli: &Cli, tag: Option<&OsStr>) -> Result<(), String> {
+    // Read before any state exists, so a failure leaves nothing behind.
+    let cwd =
+        env::current_dir().map_err(|err| format!("failed to read the current directory: {err}"))?;
     let paths = build_runtime_paths(&cli.task_name)
         .map_err(|err| format!("failed to prepare paths: {err}"))?;
     let hook = cli.on_exit.as_deref().map(|command| Hook {
@@ -704,10 +1071,20 @@ fn start_task(cli: &Cli, tag: Option<&OsStr>) -> Result<(), String> {
         session: &paths.session_name,
         log: &paths.log_path,
         hook_log: &paths.hook_log_path,
+        status_file: &paths.hook_status_path,
     });
-    let script = render_script(&cli.command, hook.as_ref());
+    let script = render_script(&cli.command, &paths.ended_at_path, hook.as_ref());
+    let meta = meta_json(&LaunchMeta {
+        session: &paths.session_name,
+        task: &cli.task_name,
+        tag,
+        cwd: &cwd,
+        argv: &cli.command,
+        created_at: &utc_timestamp(SystemTime::now()),
+        has_hook: hook.is_some(),
+    });
 
-    if let Err(err) = launch_task(&paths, &script, tag) {
+    if let Err(err) = launch_task(&paths, &script, tag, meta.as_bytes(), &cwd) {
         remove_state_dir(&paths);
         return Err(err);
     }
@@ -741,17 +1118,25 @@ fn new_session_args(session_name: &str, cwd: &Path, runner: &OsStr) -> Vec<OsStr
     ]
 }
 
-/// Write the script and the tag, then start the tmux session. The tag is on
-/// disk before the session exists, so a running task always has it. Splitting
-/// this from `start_task` lets a failure unwind the state directory the caller
-/// created.
-fn launch_task(paths: &RuntimePaths, script: &[u8], tag: Option<&OsStr>) -> Result<(), String> {
+/// Write the script, the tag and `meta.json`, then start the tmux session.
+/// All three are on disk before the session exists, so a running task always
+/// has them. Splitting this from `start_task` lets a failure unwind the state
+/// directory the caller created.
+fn launch_task(
+    paths: &RuntimePaths,
+    script: &[u8],
+    tag: Option<&OsStr>,
+    meta: &[u8],
+    cwd: &Path,
+) -> Result<(), String> {
     fs::write(&paths.script_path, script)
         .map_err(|err| format!("failed to write {}: {err}", paths.script_path.display()))?;
     if let Some(tag) = tag {
         fs::write(&paths.tag_path, tag.as_bytes())
             .map_err(|err| format!("failed to write {}: {err}", paths.tag_path.display()))?;
     }
+    write_atomically(&paths.meta_path, meta)
+        .map_err(|err| format!("failed to write {}: {err}", paths.meta_path.display()))?;
 
     let mut runner = Vec::new();
     runner.extend_from_slice(b"bash ");
@@ -761,11 +1146,8 @@ fn launch_task(paths: &RuntimePaths, script: &[u8], tag: Option<&OsStr>) -> Resu
     runner.extend_from_slice(b" 2>&1");
     let runner = OsString::from_vec(runner);
 
-    let cwd =
-        env::current_dir().map_err(|err| format!("failed to read the current directory: {err}"))?;
-
     let output = Command::new("tmux")
-        .args(new_session_args(&paths.session_name, &cwd, &runner))
+        .args(new_session_args(&paths.session_name, cwd, &runner))
         .output()
         .map_err(|err| format!("failed to start tmux: {err}"))?;
 
@@ -833,7 +1215,10 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, Str
     if first == "--version" || first == "-V" {
         return Ok(CliAction::Version);
     }
-    if matches!(first.as_str(), "wait" | "list" | "show" | "clean" | "rm") {
+    if matches!(
+        first.as_str(),
+        "wait" | "list" | "show" | "status" | "clean" | "rm"
+    ) {
         let rest: Vec<OsString> = args.collect();
         if starts_a_task(&rest) {
             return parse_run(first, rest.into_iter());
@@ -843,6 +1228,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, Str
             "wait" => parse_wait_subcommand(rest),
             "list" => parse_list(rest),
             "show" => parse_show_subcommand(rest),
+            "status" => parse_status(rest),
             "clean" => parse_clean(rest),
             _ => parse_rm_subcommand(rest),
         };
@@ -1074,6 +1460,33 @@ fn parse_show(
     }))
 }
 
+/// `status [--json] <session>`. `--json` may come before or after the name;
+/// any other word is the session name, so a name that starts with `-` (a task
+/// named `-x`) still reads as one.
+fn parse_status(args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
+    let mut json = false;
+    let mut session_name = None;
+    for arg in args {
+        let arg = arg
+            .into_string()
+            .map_err(|_| "arguments must be valid UTF-8".to_string())?;
+        match arg.as_str() {
+            "--json" => json = true,
+            "--help" | "-h" => return Ok(CliAction::Help),
+            _ if session_name.is_some() => {
+                return Err(format!("unexpected argument for status: {arg}"));
+            }
+            _ if !is_valid_session_name(&arg) => {
+                return Err(format!("invalid session name: {arg}"));
+            }
+            _ => session_name = Some(arg),
+        }
+    }
+    let session_name =
+        session_name.ok_or_else(|| "missing session name after `status`".to_string())?;
+    Ok(CliAction::Status(StatusCli { session_name, json }))
+}
+
 fn parse_clean(mut args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
     let mut older_than: Option<Duration> = None;
     let mut dry_run = false;
@@ -1239,7 +1652,10 @@ fn build_runtime_paths_in(root: &Path, task_name: &str) -> io::Result<RuntimePat
         script_path: dir.join("run.sh"),
         log_path: dir.join("output.log"),
         hook_log_path: dir.join("hook.log"),
+        hook_status_path: dir.join("hook.status"),
+        ended_at_path: dir.join("ended_at"),
         tag_path: dir.join("tag"),
+        meta_path: dir.join("meta.json"),
     })
 }
 
@@ -1598,20 +2014,25 @@ fn normalize_task_name(task_name: &str) -> String {
     }
 }
 
-/// The task's wrapper: run the command, append the marker, run the hook if
-/// there is one, and exit with the command's status. The hook comes after the
-/// marker, so `wait` returns as soon as the command ends and a slow or failing
-/// hook neither delays it nor changes the status. Its output goes to its own
-/// log, because the marker must stay the last line of `output.log`.
-fn render_script(command: &[OsString], hook: Option<&Hook>) -> Vec<u8> {
+/// The task's wrapper: run the command, record when it ended, append the
+/// marker, run the hook if there is one and record its exit status, and exit
+/// with the command's status. The hook comes after the marker, so `wait`
+/// returns as soon as the command ends and a slow or failing hook neither
+/// delays it nor changes the status. Its output goes to its own log, because
+/// the marker must stay the last line of `output.log`. `ended_at` is written
+/// before the marker, so a task with a marker has it; each record is a temp
+/// file renamed into place, so a reader never sees half of one, and a failure
+/// to write it is silent, so it never adds to the log or changes the status.
+fn render_script(command: &[OsString], ended_at: &Path, hook: Option<&Hook>) -> Vec<u8> {
     let mut script = Vec::new();
     script.extend_from_slice(b"#!/usr/bin/env bash\nset -uo pipefail\ncmd=(");
     for arg in command {
         script.push(b' ');
         script.extend_from_slice(&quote_bytes(arg.as_os_str().as_bytes()));
     }
-    script
-        .extend_from_slice(b" )\n\"${cmd[@]}\"\nstatus=$?\nprintf '__DONE__:%s\\n' \"$status\"\n");
+    script.extend_from_slice(b" )\n\"${cmd[@]}\"\nstatus=$?\n");
+    push_atomic_record(&mut script, b"date -u '+%Y-%m-%dT%H:%M:%SZ'", ended_at);
+    script.extend_from_slice(b"printf '__DONE__:%s\\n' \"$status\"\n");
     if let Some(hook) = hook {
         script.extend_from_slice(b"exec >/dev/null 2>&1\n");
         script.extend_from_slice(b"TMUX_RUN_STATUS=\"$status\" TMUX_RUN_SESSION=");
@@ -1622,10 +2043,55 @@ fn render_script(command: &[OsString], hook: Option<&Hook>) -> Vec<u8> {
         script.extend_from_slice(&quote_bytes(hook.command.as_bytes()));
         script.extend_from_slice(b" </dev/null >");
         script.extend_from_slice(&quote_bytes(hook.hook_log.as_os_str().as_bytes()));
-        script.extend_from_slice(b" 2>&1\n");
+        script.extend_from_slice(b" 2>&1\nhook_status=$?\n");
+        push_atomic_record(
+            &mut script,
+            b"printf '%s\\n' \"$hook_status\"",
+            hook.status_file,
+        );
     }
     script.extend_from_slice(b"exit \"$status\"\n");
     script
+}
+
+/// One wrapper line that writes `producer`'s stdout to `<path>.tmp` and renames
+/// it to `path`, with every error, a failed redirect included, discarded.
+fn push_atomic_record(script: &mut Vec<u8>, producer: &[u8], path: &Path) {
+    let tmp = quote_bytes(&temp_path(path).into_os_string().into_vec());
+    script.extend_from_slice(b"{ ");
+    script.extend_from_slice(producer);
+    script.extend_from_slice(b" >");
+    script.extend_from_slice(&tmp);
+    script.extend_from_slice(b" && mv -f ");
+    script.extend_from_slice(&tmp);
+    script.push(b' ');
+    script.extend_from_slice(&quote_bytes(path.as_os_str().as_bytes()));
+    script.extend_from_slice(b"; } </dev/null >/dev/null 2>&1\n");
+}
+
+/// `<path>.tmp`, where a record is written before it is renamed to `path`.
+fn temp_path(path: &Path) -> PathBuf {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    PathBuf::from(tmp)
+}
+
+/// Write `contents` to `path` through `<path>.tmp`, synced before it is renamed
+/// into place, so a reader sees the old file or the whole new one, never part
+/// of it. The temp file is removed when the write fails.
+fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let tmp = temp_path(path);
+    let written = fs::File::create(&tmp).and_then(|mut file| {
+        io::Write::write_all(&mut file, contents)?;
+        file.sync_all()
+    });
+    match written.and_then(|()| fs::rename(&tmp, path)) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
 }
 
 /// POSIX single-quote a byte string, preserving every byte exactly. `'` inside
@@ -1679,6 +2145,327 @@ fn json_status(status: Option<u8>) -> String {
         Some(status) => status.to_string(),
         None => "null".to_string(),
     }
+}
+
+/// A parsed JSON value, enough to read back `meta.json`. A number keeps its
+/// text, since only `schema` is one and it is compared exactly.
+#[derive(Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    /// An object's value for `key`; the last one when it repeats.
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Object(fields) => fields
+                .iter()
+                .rev()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value),
+            _ => None,
+        }
+    }
+}
+
+/// Deeper nesting than this is refused rather than risking the stack.
+const JSON_MAX_DEPTH: usize = 32;
+
+/// Parse one JSON document (RFC 8259), surrounded by optional whitespace.
+fn parse_json(text: &str) -> Result<Json, String> {
+    let mut parser = JsonParser {
+        bytes: text.as_bytes(),
+        at: 0,
+    };
+    let value = parser.value(0)?;
+    parser.skip_whitespace();
+    if parser.at != parser.bytes.len() {
+        return Err(parser.error("trailing characters"));
+    }
+    Ok(value)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl JsonParser<'_> {
+    fn error(&self, what: &str) -> String {
+        format!("{what} at byte {}", self.at)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.at).copied()
+    }
+
+    fn skip_whitespace(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    /// Step past `byte` after optional whitespace, or fail.
+    fn expect(&mut self, byte: u8) -> Result<(), String> {
+        self.skip_whitespace();
+        if self.peek() == Some(byte) {
+            self.at += 1;
+            Ok(())
+        } else {
+            Err(self.error(&format!("expected `{}`", char::from(byte))))
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > JSON_MAX_DEPTH {
+            return Err(self.error("nesting too deep"));
+        }
+        self.skip_whitespace();
+        match self.peek() {
+            Some(b'n') => self.literal("null", Json::Null),
+            Some(b't') => self.literal("true", Json::Bool(true)),
+            Some(b'f') => self.literal("false", Json::Bool(false)),
+            Some(b'"') => self.string().map(Json::String),
+            Some(b'[') => self.array(depth),
+            Some(b'{') => self.object(depth),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            _ => Err(self.error("expected a value")),
+        }
+    }
+
+    fn literal(&mut self, word: &str, value: Json) -> Result<Json, String> {
+        if self.bytes[self.at..].starts_with(word.as_bytes()) {
+            self.at += word.len();
+            Ok(value)
+        } else {
+            Err(self.error("invalid literal"))
+        }
+    }
+
+    /// After `[` or `{`: `true` and the closing byte consumed when the
+    /// container is empty.
+    fn closes_empty(&mut self, close: u8) -> bool {
+        self.skip_whitespace();
+        let empty = self.peek() == Some(close);
+        if empty {
+            self.at += 1;
+        }
+        empty
+    }
+
+    /// After an element: `true` at the closing byte, `false` at a comma.
+    fn closes_after_element(&mut self, close: u8) -> Result<bool, String> {
+        self.skip_whitespace();
+        match self.peek() {
+            Some(b',') => {
+                self.at += 1;
+                Ok(false)
+            }
+            Some(byte) if byte == close => {
+                self.at += 1;
+                Ok(true)
+            }
+            _ => Err(self.error(&format!("expected `,` or `{}`", char::from(close)))),
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Result<Json, String> {
+        self.at += 1;
+        let mut items = Vec::new();
+        if self.closes_empty(b']') {
+            return Ok(Json::Array(items));
+        }
+        loop {
+            items.push(self.value(depth + 1)?);
+            if self.closes_after_element(b']')? {
+                return Ok(Json::Array(items));
+            }
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Json, String> {
+        self.at += 1;
+        let mut fields = Vec::new();
+        if self.closes_empty(b'}') {
+            return Ok(Json::Object(fields));
+        }
+        loop {
+            self.skip_whitespace();
+            let key = self.string()?;
+            self.expect(b':')?;
+            fields.push((key, self.value(depth + 1)?));
+            if self.closes_after_element(b'}')? {
+                return Ok(Json::Object(fields));
+            }
+        }
+    }
+
+    fn digits(&mut self) -> Result<(), String> {
+        let start = self.at;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.at += 1;
+        }
+        if self.at == start {
+            Err(self.error("expected a digit"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.at;
+        if self.peek() == Some(b'-') {
+            self.at += 1;
+        }
+        // No leading zeros: `0` alone, or digits starting 1 to 9.
+        if self.peek() == Some(b'0') {
+            self.at += 1;
+        } else {
+            self.digits()?;
+        }
+        if self.peek() == Some(b'.') {
+            self.at += 1;
+            self.digits()?;
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.at += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            self.digits()?;
+        }
+        Ok(Json::Number(
+            String::from_utf8_lossy(&self.bytes[start..self.at]).into_owned(),
+        ))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(self.error("expected a string"));
+        }
+        self.at += 1;
+        let mut text = String::new();
+        loop {
+            // Copy the run of plain bytes up to the next quote, backslash or
+            // control byte; the input is a `str`, so the run is UTF-8.
+            let start = self.at;
+            while matches!(self.peek(), Some(byte) if byte != b'"' && byte != b'\\' && byte >= 0x20)
+            {
+                self.at += 1;
+            }
+            text.push_str(&String::from_utf8_lossy(&self.bytes[start..self.at]));
+            match self.peek() {
+                Some(b'"') => {
+                    self.at += 1;
+                    return Ok(text);
+                }
+                Some(b'\\') => {
+                    self.at += 1;
+                    text.push(self.escape()?);
+                }
+                Some(_) => return Err(self.error("control character in string")),
+                None => return Err(self.error("unterminated string")),
+            }
+        }
+    }
+
+    /// The character a backslash escape stands for, after the backslash.
+    fn escape(&mut self) -> Result<char, String> {
+        let byte = self
+            .peek()
+            .ok_or_else(|| self.error("unterminated string"))?;
+        self.at += 1;
+        Ok(match byte {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => return self.unicode_escape(),
+            _ => return Err(self.error("invalid escape")),
+        })
+    }
+
+    /// After `\u`: one code point, or a surrogate pair spelled as two escapes.
+    fn unicode_escape(&mut self) -> Result<char, String> {
+        let high = self.hex4()?;
+        let code = if (0xD800..0xDC00).contains(&high) {
+            if !self.bytes[self.at..].starts_with(b"\\u") {
+                return Err(self.error("unpaired surrogate"));
+            }
+            self.at += 2;
+            let low = self.hex4()?;
+            if !(0xDC00..0xE000).contains(&low) {
+                return Err(self.error("unpaired surrogate"));
+            }
+            0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+        } else {
+            high
+        };
+        char::from_u32(code).ok_or_else(|| self.error("unpaired surrogate"))
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let digits = self
+            .bytes
+            .get(self.at..self.at + 4)
+            .ok_or_else(|| self.error("expected four hex digits"))?;
+        let mut code = 0;
+        for digit in digits {
+            let value = char::from(*digit)
+                .to_digit(16)
+                .ok_or_else(|| self.error("expected four hex digits"))?;
+            code = code * 16 + value;
+        }
+        self.at += 4;
+        Ok(code)
+    }
+}
+
+/// `time` as an RFC 3339 UTC timestamp to the second, `YYYY-MM-DDTHH:MM:SSZ`,
+/// the form the wrapper's `date -u '+%Y-%m-%dT%H:%M:%SZ'` writes. A time
+/// before the epoch reads as the epoch.
+fn utc_timestamp(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let (year, month, day) = civil_from_days(secs / 86_400);
+    let in_day = secs % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        in_day / 3600,
+        in_day % 3600 / 60,
+        in_day % 60
+    )
+}
+
+/// The proleptic Gregorian (year, month, day) that is `days` after
+/// 1970-01-01, by Howard Hinnant's `civil_from_days`: count in 400-year eras
+/// from 0000-03-01, so the leap day ends each counted year.
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let shifted = days + 719_468;
+    let era = shifted / 146_097;
+    let day_of_era = shifted % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = if month_from_march < 10 {
+        month_from_march + 3
+    } else {
+        month_from_march - 9
+    };
+    let year = era * 400 + year_of_era + u64::from(month <= 2);
+    (year, month, day)
 }
 
 fn run_completion(cli: &CompletionCli) -> Result<i32, String> {
@@ -1946,6 +2733,7 @@ mod tests {
                 OsString::from("hello world"),
                 OsString::from("it's ok"),
             ],
+            Path::new("/s/ended_at"),
             None,
         ))
         .unwrap();
@@ -1963,6 +2751,7 @@ mod tests {
                 OsString::from(""),
                 OsString::from("a'b"),
             ],
+            Path::new("/s/ended_at"),
             None,
         ))
         .unwrap();
@@ -2005,6 +2794,7 @@ mod tests {
                     OsString::from("shim"),
                     OsString::from("hello world"),
                 ],
+                &dir.join("ended_at"),
                 None,
             ),
         )
@@ -2080,37 +2870,70 @@ mod tests {
         );
     }
 
-    /// Run a rendered script the way tmux-run does, with stdout and stderr
-    /// in `output.log`, and return (exit code, output.log, hook.log).
-    fn run_rendered(command: &[&str], hook: Option<&str>) -> (Option<i32>, String, Option<String>) {
+    /// What a rendered script left behind when run the way tmux-run runs it,
+    /// with stdout and stderr in `output.log`.
+    struct Rendered {
+        code: Option<i32>,
+        output: String,
+        hook_output: Option<String>,
+        ended_at: Option<String>,
+        hook_status: Option<String>,
+        /// The state directory's file names, sorted.
+        files: Vec<String>,
+    }
+
+    fn run_rendered(command: &[&str], hook: Option<&str>) -> Rendered {
         let dir = env::temp_dir().join(format!("tmux-run-test-{}", unique_suffix()));
         fs::create_dir_all(&dir).unwrap();
         let log = dir.join("output.log");
         let hook_log = dir.join("hook.log");
+        let hook_status = dir.join("hook.status");
+        let ended_at = dir.join("ended_at");
         let hook = hook.map(|command| Hook {
             command: OsStr::new(command),
             session: "demo_1-2",
             log: &log,
             hook_log: &hook_log,
+            status_file: &hook_status,
         });
         let command: Vec<OsString> = command.iter().map(OsString::from).collect();
         let script_path = dir.join("run.sh");
-        fs::write(&script_path, render_script(&command, hook.as_ref())).unwrap();
+        fs::write(
+            &script_path,
+            render_script(&command, &ended_at, hook.as_ref()),
+        )
+        .unwrap();
         let status = Command::new("bash")
             .arg(&script_path)
             .stdout(fs::File::create(&log).unwrap())
             .stderr(Stdio::null())
             .status()
             .unwrap();
-        let output = fs::read_to_string(&log).unwrap();
-        let hook_output = fs::read_to_string(&hook_log).ok();
+        let mut files: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        let rendered = Rendered {
+            code: status.code(),
+            output: fs::read_to_string(&log).unwrap(),
+            hook_output: fs::read_to_string(&hook_log).ok(),
+            ended_at: fs::read_to_string(&ended_at).ok(),
+            hook_status: fs::read_to_string(&hook_status).ok(),
+            files,
+        };
         fs::remove_dir_all(dir).unwrap();
-        (status.code(), output, hook_output)
+        rendered
     }
 
     #[test]
     fn the_hook_runs_after_the_marker_with_the_status_session_and_log() {
-        let (code, output, hook_output) = run_rendered(
+        let Rendered {
+            code,
+            output,
+            hook_output,
+            ..
+        } = run_rendered(
             &["bash", "-c", "echo work; exit 7"],
             Some(
                 "printf '%s|%s|%s|' \"$TMUX_RUN_STATUS\" \"$TMUX_RUN_SESSION\" \"${TMUX_RUN_LOG##*/}\"; grep -c __DONE__:7 \"$TMUX_RUN_LOG\"; echo to-stderr >&2",
@@ -2130,8 +2953,12 @@ mod tests {
 
     #[test]
     fn a_failing_hook_changes_nothing_and_reads_no_stdin() {
-        let (code, output, hook_output) =
-            run_rendered(&["true"], Some("cat; echo hook-failed; exit 3"));
+        let Rendered {
+            code,
+            output,
+            hook_output,
+            ..
+        } = run_rendered(&["true"], Some("cat; echo hook-failed; exit 3"));
         assert_eq!(code, Some(0));
         assert_eq!(output, "__DONE__:0\n");
         assert_eq!(hook_output.as_deref(), Some("hook-failed\n"));
@@ -2139,8 +2966,12 @@ mod tests {
 
     #[test]
     fn a_hook_starting_with_dash_is_a_shell_command() {
-        let (code, output, hook_output) =
-            run_rendered(&["true"], Some("-c() { printf 'hook-ok\\n'; }; -c"));
+        let Rendered {
+            code,
+            output,
+            hook_output,
+            ..
+        } = run_rendered(&["true"], Some("-c() { printf 'hook-ok\\n'; }; -c"));
 
         assert_eq!(code, Some(0));
         assert_eq!(output, "__DONE__:0\n");
@@ -2235,13 +3066,17 @@ mod tests {
     }
 
     #[test]
-    fn without_a_hook_the_script_is_unchanged() {
+    fn without_a_hook_the_script_records_the_end_and_runs_no_hook() {
         let command = [OsString::from("true")];
-        let script = String::from_utf8(render_script(&command, None)).unwrap();
+        let script =
+            String::from_utf8(render_script(&command, Path::new("/s/ended_at"), None)).unwrap();
         assert!(script.ends_with(
-            "\"${cmd[@]}\"\nstatus=$?\nprintf '__DONE__:%s\\n' \"$status\"\nexit \"$status\"\n"
+            "\"${cmd[@]}\"\nstatus=$?\n\
+             { date -u '+%Y-%m-%dT%H:%M:%SZ' >'/s/ended_at.tmp' && mv -f '/s/ended_at.tmp' '/s/ended_at'; } </dev/null >/dev/null 2>&1\n\
+             printf '__DONE__:%s\\n' \"$status\"\nexit \"$status\"\n"
         ));
         assert!(!script.contains("TMUX_RUN_"));
+        assert!(!script.contains("hook"));
     }
 
     #[test]
@@ -3755,6 +4590,714 @@ mod tests {
         );
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn utc_timestamps_follow_the_gregorian_calendar() {
+        let at = |secs: u64| utc_timestamp(UNIX_EPOCH + Duration::from_secs(secs));
+        assert_eq!(at(0), "1970-01-01T00:00:00Z");
+        assert_eq!(at(946_684_799), "1999-12-31T23:59:59Z");
+        assert_eq!(
+            at(951_868_799),
+            "2000-02-29T23:59:59Z",
+            "a 400-year leap day"
+        );
+        assert_eq!(at(1_797_184_200), "2026-12-13T17:50:00Z");
+        assert_eq!(
+            at(4_107_542_400),
+            "2100-03-01T00:00:00Z",
+            "2100 is no leap year"
+        );
+        assert_eq!(
+            utc_timestamp(UNIX_EPOCH - Duration::from_secs(1)),
+            "1970-01-01T00:00:00Z",
+            "before the epoch reads as the epoch"
+        );
+        assert_eq!(civil_from_days(59), (1970, 3, 1));
+        assert_eq!(civil_from_days(365), (1971, 1, 1));
+    }
+
+    fn launch_meta_json(tag: Option<&OsStr>, argv: &[OsString], has_hook: bool) -> String {
+        meta_json(&LaunchMeta {
+            session: "b_1-2",
+            task: "b \"x\"",
+            tag,
+            cwd: Path::new(OsStr::from_bytes(b"/w/it's\n\\\xff")),
+            argv,
+            created_at: "2026-12-13T17:50:00Z",
+            has_hook,
+        })
+    }
+
+    #[test]
+    fn meta_json_escapes_every_field_and_reads_back() {
+        let argv = [
+            OsString::from("printf"),
+            OsString::from("a\"b\\c\nd\t"),
+            OsString::from_vec(b"\xfe'".to_vec()),
+        ];
+        let json = launch_meta_json(Some(OsStr::from_bytes(b"pi:\"q\"\x01\xff")), &argv, true);
+        assert_eq!(
+            json,
+            "{\"schema\":1,\"session\":\"b_1-2\",\"task\":\"b \\\"x\\\"\",\"tag\":\"pi:\\\"q\\\"\\u0001\u{fffd}\",\"cwd\":\"/w/it's\\n\\\\\u{fffd}\",\"argv\":[\"printf\",\"a\\\"b\\\\c\\nd\\t\",\"\u{fffd}'\"],\"created_at\":\"2026-12-13T17:50:00Z\",\"has_hook\":true}\n"
+        );
+        assert_eq!(
+            parse_meta(json.as_bytes()).unwrap(),
+            Meta {
+                task: Some("b \"x\"".to_string()),
+                cwd: Some("/w/it's\n\\\u{fffd}".to_string()),
+                argv: Some(vec![
+                    "printf".to_string(),
+                    "a\"b\\c\nd\t".to_string(),
+                    "\u{fffd}'".to_string()
+                ]),
+                created_at: Some("2026-12-13T17:50:00Z".to_string()),
+                has_hook: Some(true),
+            }
+        );
+
+        let json = launch_meta_json(None, &[OsString::from("true")], false);
+        assert!(json.contains("\"tag\":null,"), "{json}");
+        assert!(json.ends_with(",\"has_hook\":false}\n"), "{json}");
+        assert_eq!(parse_meta(json.as_bytes()).unwrap().has_hook, Some(false));
+    }
+
+    #[test]
+    fn parse_meta_refuses_what_tmux_run_did_not_write() {
+        for (bytes, error) in [
+            (&b"{\"schema\":2}"[..], "unsupported schema 2"),
+            (b"{\"schema\":1.0}", "unsupported schema 1.0"),
+            (b"{\"schema\":\"1\"}", "no schema"),
+            (b"{}", "no schema"),
+            (b"[1]", "not a JSON object"),
+            (b"{\"schema\":1", "expected `,` or `}` at byte 11"),
+            (b"{\"schema\":1}\xff", "not UTF-8"),
+        ] {
+            assert_eq!(
+                parse_meta(bytes).unwrap_err(),
+                error,
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_meta_reads_a_field_of_the_wrong_type_as_missing() {
+        let meta = parse_meta(
+            br#"{"schema":1,"task":7,"cwd":null,"argv":["a",1],"created_at":[],"has_hook":"yes","new":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(meta, Meta::default());
+        let meta = parse_meta(br#"{"schema":1,"argv":[],"has_hook":false}"#).unwrap();
+        assert_eq!(meta.argv, Some(Vec::new()));
+        assert_eq!(meta.has_hook, Some(false));
+    }
+
+    #[test]
+    fn read_meta_tells_a_missing_file_from_a_damaged_one() {
+        let dir = test_dir("read-meta");
+        assert_eq!(read_meta(&dir).unwrap(), None);
+
+        fs::write(dir.join("meta.json"), "{\"schema\":1,\"task\":\"t\"}\n").unwrap();
+        assert_eq!(read_meta(&dir).unwrap().unwrap().task.as_deref(), Some("t"));
+
+        fs::write(dir.join("meta.json"), "{\"schema\":").unwrap();
+        let error = read_meta(&dir).unwrap_err();
+        assert!(error.starts_with("invalid "), "{error}");
+        assert!(
+            error.ends_with("meta.json: expected a value at byte 10"),
+            "{error}"
+        );
+
+        fs::remove_file(dir.join("meta.json")).unwrap();
+        fs::create_dir(dir.join("meta.json")).unwrap();
+        assert!(read_meta(&dir).unwrap_err().starts_with("failed to read "));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parse_json_reads_every_kind_of_value() {
+        assert_eq!(
+            parse_json(" { \"a\" : [ null , true,false, -0, 12.5e+3, 3E-2, \"\" ] , \"b\":{}, \"c\":[] } \n")
+                .unwrap(),
+            Json::Object(vec![
+                (
+                    "a".to_string(),
+                    Json::Array(vec![
+                        Json::Null,
+                        Json::Bool(true),
+                        Json::Bool(false),
+                        Json::Number("-0".to_string()),
+                        Json::Number("12.5e+3".to_string()),
+                        Json::Number("3E-2".to_string()),
+                        Json::String(String::new()),
+                    ])
+                ),
+                ("b".to_string(), Json::Object(Vec::new())),
+                ("c".to_string(), Json::Array(Vec::new())),
+            ])
+        );
+        let repeated = parse_json(r#"{"k":1,"k":2}"#).unwrap();
+        assert_eq!(repeated.get("k"), Some(&Json::Number("2".to_string())));
+        assert_eq!(repeated.get("missing"), None);
+        assert_eq!(Json::Null.get("k"), None);
+    }
+
+    #[test]
+    fn parse_json_decodes_every_string_escape() {
+        assert_eq!(
+            parse_json(r#""q\" b\\ s\/ \b\f\n\r\t \u00e9\u0041 \ud83d\ude00 café""#).unwrap(),
+            Json::String("q\" b\\ s/ \u{8}\u{c}\n\r\t éA \u{1f600} café".to_string())
+        );
+        assert_eq!(
+            parse_json(r#""\uFFFD\uffff""#).unwrap(),
+            Json::String("\u{fffd}\u{ffff}".to_string())
+        );
+        // Every value json_string writes reads back unchanged.
+        let text = "\"\\\n\r\t\u{1}\u{1f}\u{7f} é \u{1f600}";
+        assert_eq!(
+            parse_json(&json_string(text)).unwrap(),
+            Json::String(text.to_string())
+        );
+    }
+
+    #[test]
+    fn parse_json_refuses_malformed_documents() {
+        for (text, error) in [
+            ("", "expected a value at byte 0"),
+            ("1 2", "trailing characters at byte 2"),
+            ("nul", "invalid literal at byte 0"),
+            ("tru", "invalid literal at byte 0"),
+            ("fals", "invalid literal at byte 0"),
+            ("+1", "expected a value at byte 0"),
+            ("-", "expected a digit at byte 1"),
+            ("01", "trailing characters at byte 1"),
+            ("1.", "expected a digit at byte 2"),
+            ("1e", "expected a digit at byte 2"),
+            ("1e+", "expected a digit at byte 3"),
+            ("[1,]", "expected a value at byte 3"),
+            ("[1 2]", "expected `,` or `]` at byte 3"),
+            ("{\"a\" 1}", "expected `:` at byte 5"),
+            ("{1:2}", "expected a string at byte 1"),
+            ("{\"a\":1,}", "expected a string at byte 7"),
+            ("\"abc", "unterminated string at byte 4"),
+            ("\"abc\\", "unterminated string at byte 5"),
+            ("\"a\nb\"", "control character in string at byte 2"),
+            ("\"\\x\"", "invalid escape at byte 3"),
+            ("\"\\u12\"", "expected four hex digits at byte 3"),
+            ("\"\\u12g4\"", "expected four hex digits at byte 3"),
+            ("\"\\u+123\"", "expected four hex digits at byte 3"),
+            ("\"\\ud83d\"", "unpaired surrogate at byte 7"),
+            ("\"\\ud83dx\"", "unpaired surrogate at byte 7"),
+            ("\"\\ud83d\\u0041\"", "unpaired surrogate at byte 13"),
+            ("\"\\ude00\"", "unpaired surrogate at byte 7"),
+        ] {
+            assert_eq!(parse_json(text).unwrap_err(), error, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn parse_json_bounds_its_nesting() {
+        let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(parse_json(&nested(JSON_MAX_DEPTH + 1)).is_ok());
+        assert_eq!(
+            parse_json(&nested(JSON_MAX_DEPTH + 2)).unwrap_err(),
+            format!("nesting too deep at byte {}", JSON_MAX_DEPTH + 1)
+        );
+        let objects = format!(
+            "{}1{}",
+            "{\"a\":".repeat(JSON_MAX_DEPTH + 1),
+            "}".repeat(JSON_MAX_DEPTH + 1)
+        );
+        assert!(
+            parse_json(&objects)
+                .unwrap_err()
+                .starts_with("nesting too deep")
+        );
+    }
+
+    #[test]
+    fn write_atomically_replaces_the_whole_file_and_leaves_no_temp_file() {
+        let dir = test_dir("atomic");
+        let path = dir.join("meta.json");
+
+        write_atomically(&path, b"first").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        write_atomically(&path, b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert!(!dir.join("meta.json.tmp").exists());
+
+        // The rename fails onto a directory; the temp file goes with it.
+        let blocked = dir.join("blocked");
+        fs::create_dir_all(blocked.join("child")).unwrap();
+        assert!(write_atomically(&blocked, b"x").is_err());
+        assert!(!dir.join("blocked.tmp").exists());
+        assert!(blocked.join("child").is_dir());
+
+        assert!(write_atomically(&dir.join("missing/meta.json"), b"x").is_err());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_wrapper_records_the_end_before_the_marker_and_the_hook_outcome_after_it() {
+        let Rendered {
+            code,
+            output,
+            hook_output,
+            ended_at,
+            hook_status,
+            files,
+        } = run_rendered(
+            &["bash", "-c", "echo work; exit 7"],
+            Some("cat \"${TMUX_RUN_LOG%/*}/ended_at\"; ls \"${TMUX_RUN_LOG%/*}\"; exit 0"),
+        );
+        let ended_at = ended_at.expect("ended_at is written");
+        assert_eq!(code, Some(7));
+        assert_eq!(output, "work\n__DONE__:7\n", "nothing extra in the log");
+        assert!(ended_at.ends_with('\n'), "{ended_at:?}");
+        assert_eq!(
+            utc_timestamp(SystemTime::now()).len(),
+            ended_at.trim_end().len()
+        );
+        assert!(
+            ended_at.trim_end().starts_with("20") && ended_at.trim_end().ends_with('Z'),
+            "{ended_at:?}"
+        );
+        assert_eq!(
+            hook_output,
+            Some(format!(
+                "{ended_at}ended_at\nhook.log\noutput.log\nrun.sh\n"
+            )),
+            "the hook sees ended_at written and no record half-written"
+        );
+        assert_eq!(hook_status.as_deref(), Some("0\n"));
+        assert_eq!(
+            files,
+            [
+                "ended_at",
+                "hook.log",
+                "hook.status",
+                "output.log",
+                "run.sh"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_wrapper_records_a_failing_hook_and_no_hook_at_all() {
+        let failed = run_rendered(&["true"], Some("exit 9"));
+        assert_eq!(failed.code, Some(0));
+        assert_eq!(failed.output, "__DONE__:0\n");
+        assert_eq!(failed.hook_status.as_deref(), Some("9\n"));
+
+        let plain = run_rendered(&["bash", "-c", "exit 4"], None);
+        assert_eq!(plain.code, Some(4));
+        assert_eq!(plain.output, "__DONE__:4\n");
+        assert!(plain.ended_at.is_some());
+        assert_eq!(plain.hook_status, None);
+        assert_eq!(plain.files, ["ended_at", "output.log", "run.sh"]);
+    }
+
+    #[test]
+    fn build_runtime_paths_puts_every_record_in_the_task_directory() {
+        let root = test_dir("record-paths");
+        let paths = build_runtime_paths_in(&root, "build").unwrap();
+        let dir = paths.script_path.parent().unwrap();
+        assert_eq!(paths.meta_path, dir.join("meta.json"));
+        assert_eq!(paths.ended_at_path, dir.join("ended_at"));
+        assert_eq!(paths.hook_status_path, dir.join("hook.status"));
+        assert!(!paths.meta_path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn status_args(args: &[&str]) -> Result<CliAction, String> {
+        let mut all = vec!["status"];
+        all.extend_from_slice(args);
+        parse_args(all.into_iter().map(OsString::from))
+    }
+
+    #[test]
+    fn parses_status_subcommand() {
+        let status = |session: &str, json: bool| {
+            CliAction::Status(StatusCli {
+                session_name: session.to_string(),
+                json,
+            })
+        };
+        assert_eq!(status_args(&["b_1-2"]).unwrap(), status("b_1-2", false));
+        assert_eq!(
+            status_args(&["--json", "b_1-2"]).unwrap(),
+            status("b_1-2", true)
+        );
+        assert_eq!(
+            status_args(&["b_1-2", "--json"]).unwrap(),
+            status("b_1-2", true)
+        );
+        assert_eq!(
+            status_args(&["-x_1-2"]).unwrap(),
+            status("-x_1-2", false),
+            "a task named `-x` has a session name starting with `-`"
+        );
+        assert_eq!(status_args(&["--help"]).unwrap(), CliAction::Help);
+        assert_eq!(status_args(&["b_1-2", "-h"]).unwrap(), CliAction::Help);
+
+        for (args, error) in [
+            (&[][..], "missing session name after `status`"),
+            (&["--json"], "missing session name after `status`"),
+            (&["../evil"], "invalid session name: ../evil"),
+            (&["--json", "a/b"], "invalid session name: a/b"),
+            (&["a_1", "b_2"], "unexpected argument for status: b_2"),
+            (
+                &["a_1", "--bogus"],
+                "unexpected argument for status: --bogus",
+            ),
+        ] {
+            assert_eq!(status_args(args).unwrap_err(), error, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_a_task_named_status() {
+        let cli = run_args(&["status", "--", "true"]).unwrap();
+        assert_eq!(cli.task_name, "status");
+        let cli = run_args(&["status", "--tag", "t", "--on-exit", "e", "--", "x"]).unwrap();
+        assert_eq!(cli.task_name, "status");
+        assert_eq!(cli.tag, Some(OsString::from("t")));
+    }
+
+    /// A task directory under `root` with the given records; `None` leaves
+    /// one out.
+    fn write_records(
+        root: &Path,
+        name: &str,
+        log: Option<&str>,
+        meta: Option<&str>,
+        hook_status: Option<&str>,
+    ) -> PathBuf {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        for (file, contents) in [
+            ("output.log", log),
+            ("meta.json", meta),
+            ("hook.status", hook_status),
+        ] {
+            if let Some(contents) = contents {
+                fs::write(dir.join(file), contents).unwrap();
+            }
+        }
+        dir
+    }
+
+    const HOOK_META: &str = r#"{"schema":1,"task":"t","cwd":"/w","argv":["true"],"created_at":"2026-12-13T17:50:00Z","has_hook":true}"#;
+    const PLAIN_META: &str = r#"{"schema":1,"task":"t","has_hook":false}"#;
+
+    fn inspect_with(root: &Path, name: &str, alive: bool) -> (TaskStatus, u32) {
+        let mut calls = 0;
+        let status = inspect_task(root, name, || {
+            calls += 1;
+            Ok(alive)
+        })
+        .unwrap()
+        .expect("the task has state");
+        (status, calls)
+    }
+
+    fn state_and_hook(root: &Path, name: &str, alive: bool) -> (SessionState, HookStatus, u32) {
+        let (status, calls) = inspect_with(root, name, alive);
+        (status.state, status.hook, calls)
+    }
+
+    #[test]
+    fn inspect_task_reads_state_and_hook_asking_tmux_at_most_once() {
+        let root = test_dir("inspect");
+        write_records(&root, "run_1", Some("work\n"), Some(HOOK_META), None);
+        write_records(&root, "done_2", Some("__DONE__:3\n"), Some(HOOK_META), None);
+        write_records(
+            &root,
+            "ok_3",
+            Some("__DONE__:0\n"),
+            Some(HOOK_META),
+            Some("0\n"),
+        );
+        write_records(
+            &root,
+            "bad_4",
+            Some("__DONE__:0\n"),
+            Some(HOOK_META),
+            Some("12"),
+        );
+        write_records(
+            &root,
+            "plain_5",
+            Some("__DONE__:1\n"),
+            Some(PLAIN_META),
+            None,
+        );
+        write_records(&root, "plain_6", Some("work\n"), Some(PLAIN_META), None);
+        write_records(&root, "old_7", Some("__DONE__:2\n"), None, None);
+
+        use HookStatus as H;
+        use SessionState as S;
+        for (name, alive, expected) in [
+            ("run_1", true, (S::Running, H::Pending, 1)),
+            ("run_1", false, (S::Ended, H::Unknown, 1)),
+            ("done_2", true, (S::Done(3), H::Pending, 1)),
+            ("done_2", false, (S::Done(3), H::Unknown, 1)),
+            ("ok_3", true, (S::Done(0), H::Ok, 0)),
+            ("bad_4", true, (S::Done(0), H::Failed, 0)),
+            ("plain_5", true, (S::Done(1), H::None, 0)),
+            ("plain_6", true, (S::Running, H::None, 1)),
+            ("plain_6", false, (S::Ended, H::None, 1)),
+            ("old_7", true, (S::Done(2), H::Unknown, 0)),
+        ] {
+            assert_eq!(
+                state_and_hook(&root, name, alive),
+                expected,
+                "{name} alive={alive}"
+            );
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inspect_task_reports_every_record() {
+        let root = test_dir("inspect-records");
+        let dir = write_records(
+            &root,
+            "t_1",
+            Some("__DONE__:0\n"),
+            Some(HOOK_META),
+            Some("1\n"),
+        );
+        fs::write(dir.join("ended_at"), "2026-12-13T17:51:00Z\n").unwrap();
+        fs::write(dir.join("tag"), "pi:1").unwrap();
+
+        let (status, _) = inspect_with(&root, "t_1", false);
+        assert_eq!(
+            status,
+            TaskStatus {
+                state: SessionState::Done(0),
+                meta: Some(Meta {
+                    task: Some("t".to_string()),
+                    cwd: Some("/w".to_string()),
+                    argv: Some(vec!["true".to_string()]),
+                    created_at: Some("2026-12-13T17:50:00Z".to_string()),
+                    has_hook: Some(true),
+                }),
+                tag: Some("pi:1".to_string()),
+                ended_at: Some("2026-12-13T17:51:00Z".to_string()),
+                hook: HookStatus::Failed,
+                log: dir.join("output.log"),
+                log_present: true,
+                hook_log: Some(dir.join("hook.log")),
+            }
+        );
+
+        fs::write(dir.join("ended_at"), " \n").unwrap();
+        fs::remove_file(dir.join("output.log")).unwrap();
+        let (status, calls) = inspect_with(&root, "t_1", false);
+        assert_eq!(status.ended_at, None, "an empty record is none");
+        assert!(!status.log_present);
+        assert_eq!(status.state, SessionState::Ended);
+        assert_eq!(calls, 1);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inspect_task_names_the_hook_log_of_a_task_with_a_hook() {
+        let root = test_dir("inspect-hook-log");
+        let plain = write_records(
+            &root,
+            "plain_1",
+            Some("__DONE__:0\n"),
+            Some(PLAIN_META),
+            None,
+        );
+        let old = write_records(&root, "old_2", Some("__DONE__:0\n"), None, None);
+        let old_hooked = write_records(&root, "old_3", Some("__DONE__:0\n"), None, None);
+        fs::write(old_hooked.join("hook.log"), "").unwrap();
+        // A stray hook.log does not give a task without a hook one.
+        fs::write(plain.join("hook.log"), "").unwrap();
+
+        assert_eq!(inspect_with(&root, "plain_1", false).0.hook_log, None);
+        assert_eq!(inspect_with(&root, "old_2", false).0.hook_log, None);
+        assert_eq!(
+            inspect_with(&root, "old_3", false).0.hook_log,
+            Some(old_hooked.join("hook.log"))
+        );
+        assert!(old.is_dir());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inspect_task_rereads_records_that_landed_while_tmux_was_asked() {
+        let root = test_dir("inspect-race");
+        let dir = write_records(&root, "t_1", Some("work\n"), Some(HOOK_META), None);
+
+        // The task finishes, its hook records its outcome and the session
+        // ends, all while tmux is asked.
+        let status = inspect_task(&root, "t_1", || {
+            fs::write(dir.join("output.log"), "work\n__DONE__:5\n").unwrap();
+            fs::write(dir.join("hook.status"), "0\n").unwrap();
+            Ok(false)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(status.state, SessionState::Done(5));
+        assert_eq!(status.hook, HookStatus::Ok);
+
+        // With the marker already there, only the hook record can land late.
+        fs::remove_file(dir.join("hook.status")).unwrap();
+        let status = inspect_task(&root, "t_1", || {
+            fs::write(dir.join("hook.status"), "2\n").unwrap();
+            Ok(false)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(status.hook, HookStatus::Failed);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inspect_task_reports_no_state_for_a_missing_or_removed_task() {
+        let root = test_dir("inspect-gone");
+        assert_eq!(
+            inspect_task(&root, "gone_1", || panic!(
+                "no state, so tmux is never asked"
+            ))
+            .unwrap(),
+            None
+        );
+
+        let dir = write_records(&root, "t_2", Some("work\n"), Some(HOOK_META), None);
+        let removed = inspect_task(&root, "t_2", || {
+            fs::remove_dir_all(&dir).unwrap();
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(removed, None, "rm or clean took it while tmux was asked");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inspect_task_fails_on_a_tmux_failure_or_a_damaged_record() {
+        let root = test_dir("inspect-error");
+        write_records(&root, "run_1", Some("work\n"), None, None);
+        write_records(&root, "hook_2", Some("__DONE__:0\n"), Some(HOOK_META), None);
+        write_records(
+            &root,
+            "bad_3",
+            Some("__DONE__:0\n"),
+            Some(HOOK_META),
+            Some("ok\n"),
+        );
+        write_records(&root, "bad_4", Some("__DONE__:0\n"), Some("{"), None);
+        write_records(
+            &root,
+            "bad_5",
+            Some("__DONE__:0\n"),
+            Some(HOOK_META),
+            Some("256"),
+        );
+
+        for name in ["run_1", "hook_2"] {
+            assert_eq!(
+                inspect_task(&root, name, || Err("tmux broke".to_string())).unwrap_err(),
+                "tmux broke",
+                "{name}"
+            );
+        }
+        let never = || -> Result<bool, String> { panic!("a damaged record fails first") };
+        let error = inspect_task(&root, "bad_3", never).unwrap_err();
+        assert!(
+            error.starts_with("invalid ") && error.ends_with("hook.status: \"ok\\n\""),
+            "{error}"
+        );
+        let error = inspect_task(&root, "bad_4", never).unwrap_err();
+        assert!(error.contains("meta.json: "), "{error}");
+        let error = inspect_task(&root, "bad_5", never).unwrap_err();
+        assert!(error.ends_with("hook.status: \"256\""), "{error}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn sample_status() -> TaskStatus {
+        TaskStatus {
+            state: SessionState::Done(4),
+            meta: Some(Meta {
+                task: Some("t \"q\"".to_string()),
+                cwd: Some("/w/a\nb".to_string()),
+                argv: Some(vec!["printf".to_string(), "a'b\tc".to_string()]),
+                created_at: Some("2026-12-13T17:50:00Z".to_string()),
+                has_hook: Some(true),
+            }),
+            tag: Some("pi:\"1\"".to_string()),
+            ended_at: Some("2026-12-13T17:51:00Z".to_string()),
+            hook: HookStatus::Failed,
+            log: PathBuf::from("/s/t_1/output.log"),
+            log_present: true,
+            hook_log: Some(PathBuf::from("/s/t_1/hook.log")),
+        }
+    }
+
+    #[test]
+    fn status_json_carries_every_field_in_order() {
+        assert_eq!(
+            status_json_object("t_1", &sample_status()),
+            r#"{"session":"t_1","task":"t \"q\"","state":"done","exit_status":4,"tag":"pi:\"1\"","cwd":"/w/a\nb","argv":["printf","a'b\tc"],"created_at":"2026-12-13T17:50:00Z","ended_at":"2026-12-13T17:51:00Z","hook_status":"failed","log_present":true,"log":"/s/t_1/output.log","hook_log":"/s/t_1/hook.log"}"#
+        );
+        let legacy = TaskStatus {
+            state: SessionState::Running,
+            meta: None,
+            tag: None,
+            ended_at: None,
+            hook: HookStatus::Unknown,
+            log: PathBuf::from("/s/o_2/output.log"),
+            log_present: false,
+            hook_log: None,
+        };
+        assert_eq!(
+            status_json_object("o_2", &legacy),
+            r#"{"session":"o_2","task":null,"state":"running","exit_status":null,"tag":null,"cwd":null,"argv":null,"created_at":null,"ended_at":null,"hook_status":"unknown","log_present":false,"log":"/s/o_2/output.log","hook_log":null}"#
+        );
+        assert_eq!(
+            status_text("o_2", &legacy),
+            "session: o_2\nstate: running\nhook_status: unknown\nlog_present: false\nlog: /s/o_2/output.log\n"
+        );
+    }
+
+    #[test]
+    fn status_text_keeps_each_field_on_its_own_line() {
+        assert_eq!(
+            status_text("t_1", &sample_status()),
+            "session: t_1\ntask: t \"q\"\nstate: done\nexit_status: 4\ntag: pi:\"1\"\ncwd: /w/a\\nb\nargv: 'printf' 'a'\\\\''b\\tc'\ncreated_at: 2026-12-13T17:50:00Z\nended_at: 2026-12-13T17:51:00Z\nhook_status: failed\nlog_present: true\nlog: /s/t_1/output.log\nhook_log: /s/t_1/hook.log\n"
+        );
+    }
+
+    #[test]
+    fn hook_statuses_have_their_documented_words() {
+        assert_eq!(HookStatus::from_code(0), HookStatus::Ok);
+        assert_eq!(HookStatus::from_code(1), HookStatus::Failed);
+        assert_eq!(HookStatus::from_code(255), HookStatus::Failed);
+        assert_eq!(
+            [
+                HookStatus::None,
+                HookStatus::Pending,
+                HookStatus::Ok,
+                HookStatus::Failed,
+                HookStatus::Unknown
+            ]
+            .map(HookStatus::word),
+            ["none", "pending", "ok", "failed", "unknown"]
+        );
     }
 
     fn test_dir(label: &str) -> PathBuf {
