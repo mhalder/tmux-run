@@ -148,3 +148,24 @@ fn fish_does_not_read_a_tag_value_as_a_subcommand() {
     options.sort();
     assert_eq!(options, ["--json", "--tag", "--tag-prefix"]);
 }
+
+#[test]
+fn bash_completes_status_with_its_flag() {
+    if !installed("bash") {
+        return;
+    }
+    assert_eq!(bash(&["tmux-run", "st"]), ["status"]);
+    assert_eq!(bash(&["tmux-run", "status", "--j"]), ["--json"]);
+    assert_eq!(bash(&["tmux-run", "status", "--json", "--j"]), ["--json"]);
+}
+
+#[test]
+fn fish_completes_status_with_its_flag() {
+    if !installed("fish") {
+        return;
+    }
+    assert_eq!(fish("tmux-run st"), ["status"]);
+    assert_eq!(fish("tmux-run status --j"), ["--json"]);
+    let after = fish("tmux-run status --");
+    assert!(!after.contains(&"--on-exit".to_string()), "{after:?}");
+}

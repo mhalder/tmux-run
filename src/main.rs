@@ -3344,6 +3344,7 @@ mod tests {
             for token in [
                 "list",
                 "show",
+                "status",
                 "wait",
                 "clean",
                 "rm",

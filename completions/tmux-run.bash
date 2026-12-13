@@ -1,5 +1,5 @@
 # bash completion for tmux-run
-# Subcommands: list show wait clean rm completion __complete
+# Subcommands: list show status wait clean rm completion __complete
 # Top-level options: --help --version
 # Launch options, after a task name: --tag --on-exit
 
@@ -8,7 +8,7 @@ _tmux_run() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local subcommands="list show wait clean rm completion __complete"
+    local subcommands="list show status wait clean rm completion __complete"
     local top_options="--help --version"
     local completion_options="--install --check"
     local launch_options="--tag --on-exit"
@@ -40,6 +40,11 @@ _tmux_run() {
             local sessions
             sessions="$(tmux-run __complete sessions "$cur" 2>/dev/null)"
             COMPREPLY=( $(compgen -W "--lines --json $sessions" -- "$cur") )
+            ;;
+        status)
+            local sessions
+            sessions="$(tmux-run __complete sessions "$cur" 2>/dev/null)"
+            COMPREPLY=( $(compgen -W "--json $sessions" -- "$cur") )
             ;;
         wait)
             if [[ "$prev" == "--timeout" ]]; then
