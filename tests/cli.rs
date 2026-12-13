@@ -156,6 +156,7 @@ fn wait_reports_recorded_exit_status() {
 
     let start = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["cli-e2e", "--", "bash", "-c", "exit 7"])
@@ -172,6 +173,7 @@ fn wait_reports_recorded_exit_status() {
 
     let wait = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["wait", &session, "--timeout", "30"])
@@ -218,6 +220,7 @@ fn on_exit_runs_once_the_task_is_done() {
 
     let start = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args([
@@ -246,6 +249,7 @@ fn on_exit_runs_once_the_task_is_done() {
 
     let wait = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["wait", &session, "--timeout", "30"])
@@ -296,6 +300,7 @@ fn wait_reports_status_when_output_lacks_trailing_newline() {
 
     let start = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args([
@@ -318,6 +323,7 @@ fn wait_reports_status_when_output_lacks_trailing_newline() {
 
     let wait = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["wait", &session, "--timeout", "30"])
@@ -359,6 +365,7 @@ fn list_and_show_report_a_finished_task() {
 
     let start = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args([
@@ -381,6 +388,7 @@ fn list_and_show_report_a_finished_task() {
 
     let wait = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["wait", &session, "--timeout", "30"])
@@ -399,6 +407,7 @@ fn list_and_show_report_a_finished_task() {
 
     let list = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .arg("list")
@@ -419,6 +428,7 @@ fn list_and_show_report_a_finished_task() {
 
     let list_json = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["list", "--json"])
@@ -441,6 +451,7 @@ fn list_and_show_report_a_finished_task() {
 
     let show = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["show", &session])
@@ -462,6 +473,7 @@ fn list_and_show_report_a_finished_task() {
 
     let show_json = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["show", &session, "--json"])
@@ -503,6 +515,7 @@ fn clean_and_rm_remove_finished_task_state() {
     let run = |args: &[&str]| {
         Command::new(bin)
             .env_remove("TMUX_RUN_TAG")
+            .env_remove("TMUX_RUN_STATE_DIR")
             .env("XDG_STATE_HOME", &state_dir)
             .env("TMUX_TMPDIR", &socket_dir)
             .args(args)
@@ -583,6 +596,7 @@ fn failed_start_leaves_no_state_behind() {
     // failed start used to leave state that list and clean could never reach.
     let start = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("PATH", &empty_bin)
         .args(["failed-start", "--", "bash", "-c", "exit 0"])
@@ -624,6 +638,7 @@ fn hook_redirect_failure_preserves_glued_marker_and_wait_status() {
 
     let start = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args([
@@ -646,6 +661,7 @@ fn hook_redirect_failure_preserves_glued_marker_and_wait_status() {
 
     let wait = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["wait", &session, "--timeout", "30"])
@@ -683,6 +699,7 @@ fn clean_preserves_state_while_hook_keeps_session_alive() {
     let run = |args: &[&str]| {
         Command::new(bin)
             .env_remove("TMUX_RUN_TAG")
+            .env_remove("TMUX_RUN_STATE_DIR")
             .env("XDG_STATE_HOME", &state_dir)
             .env("TMUX_TMPDIR", &socket_dir)
             .args(args)
@@ -769,6 +786,7 @@ fn readme_hook_example_handles_an_apostrophe_in_the_working_directory() {
         .current_dir(&work)
         .env("HOME", &home)
         .env("PATH", &path)
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .output()
@@ -781,6 +799,7 @@ fn readme_hook_example_handles_an_apostrophe_in_the_working_directory() {
     let session = session_name_from(&start.stdout);
     let wait = Command::new(env!("CARGO_BIN_EXE_tmux-run"))
         .env_remove("TMUX_RUN_TAG")
+        .env_remove("TMUX_RUN_STATE_DIR")
         .env("XDG_STATE_HOME", &state_dir)
         .env("TMUX_TMPDIR", &socket_dir)
         .args(["wait", &session, "--timeout", "30"])
@@ -848,6 +867,7 @@ fn a_tag_is_stored_verbatim_before_the_session_starts_and_listed() {
     let tag = std::ffi::OsStr::from_bytes(b"pi:s\tx\ny\\z\xff");
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_tmux-run"))
+            .env_remove("TMUX_RUN_STATE_DIR")
             .env("XDG_STATE_HOME", &state_dir)
             .env("PATH", &path)
             .env("TAG_AT_START", &at_start)
@@ -924,6 +944,7 @@ fn an_empty_or_unset_tag_stores_nothing() {
         let path = fake_tmux_path(&state_dir);
         let mut command = Command::new(env!("CARGO_BIN_EXE_tmux-run"));
         command
+            .env_remove("TMUX_RUN_STATE_DIR")
             .env("XDG_STATE_HOME", &state_dir)
             .env("PATH", &path)
             .env("TAG_AT_START", state_dir.join("tag-at-start"))
