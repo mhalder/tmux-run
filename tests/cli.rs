@@ -811,7 +811,8 @@ fn readme_hook_example_handles_an_apostrophe_in_the_working_directory() {
 
 /// A stand-in for tmux on `PATH`. `new-session` copies the task's `tag` file,
 /// as it is at that moment, to `$TAG_AT_START` and succeeds without running
-/// anything; every other tmux command fails, so no session is ever alive.
+/// anything; every other tmux command answers as tmux does with no server
+/// running, so no session is ever alive.
 fn fake_tmux_path(dir: &Path) -> std::ffi::OsString {
     use std::os::unix::fs::PermissionsExt;
 
@@ -825,6 +826,7 @@ fn fake_tmux_path(dir: &Path) -> std::ffi::OsString {
          \x20 cp \"$XDG_STATE_HOME/tmux-run/$4/tag\" \"$TAG_AT_START\" 2>/dev/null\n\
          \x20 exit 0\n\
          fi\n\
+         echo 'no server running on /tmp/fake/default' >&2\n\
          exit 1\n",
     )
     .unwrap();
@@ -1040,10 +1042,6 @@ impl Scripted {
             .collect()
     }
 
-    fn clear_calls(&self) {
-        let _ = std::fs::remove_file(self.dir.join("calls"));
-    }
-
     /// A task directory as tmux-run leaves it: `output.log` with `log`, and a
     /// `tag` file when `tag` is given.
     fn task(&self, name: &str, log: &str, tag: Option<&str>) {
@@ -1100,4 +1098,130 @@ fn tmux_run_state_dir_holds_the_state_instead_of_xdg_state_home() {
         String::from_utf8_lossy(&list.stdout),
         format!("{session}\tended\t{}\n", log.display())
     );
+}
+
+#[test]
+fn list_asks_tmux_once_for_every_unfinished_task() {
+    let fake = Scripted::new();
+    fake.task("a_1-1", "work\n", None);
+    fake.task("b_2-2", "work\n", None);
+    fake.task("c_3-3", "work\n", None);
+    fake.task("d_4-4", "ok\n__DONE__:0\n", None);
+    std::fs::write(fake.dir.join("live"), "b_2-2\nunrelated\n").unwrap();
+
+    let list = fake.run("live", &["list"]);
+    let calls = fake.calls();
+
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let states: Vec<String> = String::from_utf8_lossy(&list.stdout)
+        .lines()
+        .map(|line| line.split('\t').take(2).collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            "a_1-1 ended",
+            "b_2-2 running",
+            "c_3-3 ended",
+            "d_4-4 done 0"
+        ]
+    );
+    assert_eq!(
+        calls,
+        ["list-sessions -F #{session_name}"],
+        "one batched query, nothing per session"
+    );
+}
+
+#[test]
+fn list_does_not_ask_tmux_when_every_task_has_a_marker() {
+    let fake = Scripted::new();
+    fake.task("a_1-1", "__DONE__:0\n", None);
+    fake.task("b_2-2", "__DONE__:4\n", None);
+
+    let list = fake.run("fail", &["list", "--json"]);
+
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    assert_eq!(fake.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn no_tmux_server_means_no_task_is_running() {
+    let fake = Scripted::new();
+    fake.task("a_1-1", "work\n", None);
+
+    let list = fake.run("none", &["list"]);
+    let show = fake.run("none", &["show", "a_1-1"]);
+
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    assert!(String::from_utf8_lossy(&list.stdout).starts_with("a_1-1\tended\t"));
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    assert!(String::from_utf8_lossy(&show.stdout).contains("status: ended\n"));
+}
+
+#[test]
+fn a_tmux_failure_is_an_error_not_an_ended_task() {
+    let fake = Scripted::new();
+    fake.task("a_1-1", "work\n", None);
+
+    for args in [
+        &["list"][..],
+        &["list", "--json"],
+        &["show", "a_1-1"],
+        &["clean"],
+        &["clean", "--dry-run"],
+        &["rm", "a_1-1"],
+        &["wait", "a_1-1", "--timeout", "5"],
+    ] {
+        let output = fake.run("fail", args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stdout} {stderr}");
+        assert!(
+            stderr.contains("fake tmux exploded"),
+            "{args:?} names tmux's error: {stderr}"
+        );
+        assert!(!stdout.contains("ended"), "{args:?}: {stdout}");
+    }
+    assert!(
+        fake.state().join("a_1-1").join("output.log").is_file(),
+        "nothing was removed"
+    );
+}
+
+#[test]
+fn a_missing_tmux_binary_is_an_error_not_an_ended_task() {
+    let fake = Scripted::new();
+    fake.task("a_1-1", "work\n", None);
+    let empty_bin = fake.dir.join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+
+    for args in [&["list"][..], &["show", "a_1-1"], &["clean"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tmux-run"))
+            .env("TMUX_RUN_STATE_DIR", fake.state())
+            .env("PATH", &empty_bin)
+            .args(args)
+            .output()
+            .expect("failed to run tmux-run");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("failed to run tmux"), "{args:?}: {stderr}");
+    }
+    assert!(fake.state().join("a_1-1").is_dir(), "nothing was removed");
 }
