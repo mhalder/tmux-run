@@ -629,7 +629,7 @@ fn inspect_task(
     if !dir.is_dir() {
         return Ok(None);
     }
-    let meta = read_meta(&dir)?;
+    let meta = read_meta(&dir, name)?;
     let tag = read_tag(&dir)?;
     let log = dir.join("output.log");
     let hook_status_path = dir.join("hook.status");
@@ -651,7 +651,7 @@ fn inspect_task(
         None if is_alive()? => SessionState::Running,
         None => read_done_marker(&log)?.map_or(SessionState::Ended, SessionState::Done),
     };
-    let has_hook = meta.as_ref().and_then(|meta| meta.has_hook);
+    let has_hook = meta.as_ref().map(|meta| meta.has_hook);
     let hook = match has_hook {
         None => HookStatus::Unknown,
         Some(false) => HookStatus::None,
@@ -734,7 +734,7 @@ fn json_or_null(value: Option<&str>) -> String {
 
 fn status_json_object(name: &str, status: &TaskStatus) -> String {
     let meta = status.meta.as_ref();
-    let argv = meta.and_then(|meta| meta.argv.as_ref()).map_or_else(
+    let argv = meta.map(|meta| &meta.argv).map_or_else(
         || "null".to_string(),
         |argv| {
             let items: Vec<String> = argv.iter().map(|arg| json_string(arg)).collect();
@@ -744,13 +744,13 @@ fn status_json_object(name: &str, status: &TaskStatus) -> String {
     format!(
         "{{\"session\":{},\"task\":{},\"state\":{},\"exit_status\":{},\"tag\":{},\"cwd\":{},\"argv\":{},\"created_at\":{},\"ended_at\":{},\"hook_status\":{},\"log_present\":{},\"log\":{},\"hook_log\":{}}}",
         json_string(name),
-        json_or_null(meta.and_then(|meta| meta.task.as_deref())),
+        json_or_null(meta.map(|meta| meta.task.as_str())),
         json_string(status.state.state_word()),
         json_status(status.state.status()),
         json_or_null(status.tag.as_deref()),
-        json_or_null(meta.and_then(|meta| meta.cwd.as_deref())),
+        json_or_null(meta.map(|meta| meta.cwd.as_str())),
         argv,
-        json_or_null(meta.and_then(|meta| meta.created_at.as_deref())),
+        json_or_null(meta.map(|meta| meta.created_at.as_str())),
         json_or_null(status.ended_at.as_deref()),
         json_string(status.hook.word()),
         status.log_present,
@@ -770,24 +770,25 @@ fn status_json_object(name: &str, status: &TaskStatus) -> String {
 /// with no value has no line.
 fn status_text(name: &str, status: &TaskStatus) -> String {
     let meta = status.meta.as_ref();
-    let argv = meta.and_then(|meta| meta.argv.as_ref()).map(|argv| {
-        argv.iter()
+    let argv = meta.map(|meta| {
+        meta.argv
+            .iter()
             .map(|arg| shell_quote(arg))
             .collect::<Vec<_>>()
             .join(" ")
     });
     let fields = [
         ("session", Some(name.to_string())),
-        ("task", meta.and_then(|meta| meta.task.clone())),
+        ("task", meta.map(|meta| meta.task.clone())),
         ("state", Some(status.state.state_word().to_string())),
         (
             "exit_status",
             status.state.status().map(|code| code.to_string()),
         ),
         ("tag", status.tag.clone()),
-        ("cwd", meta.and_then(|meta| meta.cwd.clone())),
+        ("cwd", meta.map(|meta| meta.cwd.clone())),
         ("argv", argv),
-        ("created_at", meta.and_then(|meta| meta.created_at.clone())),
+        ("created_at", meta.map(|meta| meta.created_at.clone())),
         ("ended_at", status.ended_at.clone()),
         ("hook_status", Some(status.hook.word().to_string())),
         ("log_present", Some(status.log_present.to_string())),
@@ -838,25 +839,25 @@ fn meta_json(meta: &LaunchMeta) -> String {
     )
 }
 
-/// The fields of `meta.json` that `status` reports. A field that is missing
-/// or of the wrong type is `None`; the tag is read from `tag`, which `list` and
-/// `show` read too.
-#[derive(Debug, Default, PartialEq)]
+/// The fields of `meta.json` that `status` reports. The tag is read from
+/// `tag`, which `list` and `show` read too.
+#[derive(Debug, PartialEq)]
 struct Meta {
-    task: Option<String>,
-    cwd: Option<String>,
-    argv: Option<Vec<String>>,
-    created_at: Option<String>,
-    has_hook: Option<bool>,
+    task: String,
+    cwd: String,
+    argv: Vec<String>,
+    created_at: String,
+    has_hook: bool,
 }
 
-/// The launch record in `dir/meta.json`, or `None` for a task started before
-/// tmux-run wrote one. It is written whole by a rename, so a file that does
-/// not parse is damaged rather than half-written, and is an error.
-fn read_meta(dir: &Path) -> Result<Option<Meta>, String> {
+/// The launch record in `dir/meta.json` for `session`, or `None` for a task
+/// started before tmux-run wrote one. It is written whole by a rename, so a
+/// file that does not parse, or does not describe this task, is damaged or
+/// foreign rather than half-written, and is an error.
+fn read_meta(dir: &Path, session: &str) -> Result<Option<Meta>, String> {
     let path = dir.join("meta.json");
     match fs::read(&path) {
-        Ok(bytes) => parse_meta(&bytes)
+        Ok(bytes) => parse_meta(&bytes, session)
             .map(Some)
             .map_err(|err| format!("invalid {}: {err}", path.display())),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -864,7 +865,11 @@ fn read_meta(dir: &Path) -> Result<Option<Meta>, String> {
     }
 }
 
-fn parse_meta(bytes: &[u8]) -> Result<Meta, String> {
+/// Read a schema-1 `meta.json` for `session`. Every field schema 1 defines
+/// must be present with its type, `session` must be `session`, and
+/// `created_at` must be a timestamp as `utc_timestamp` writes it; a key
+/// schema 1 does not define is ignored, so a later writer can add one.
+fn parse_meta(bytes: &[u8], session: &str) -> Result<Meta, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())?;
     let json = parse_json(text)?;
     if !matches!(json, Json::Object(_)) {
@@ -875,31 +880,75 @@ fn parse_meta(bytes: &[u8]) -> Result<Meta, String> {
         Some(Json::Number(schema)) => return Err(format!("unsupported schema {schema}")),
         _ => return Err("no schema".to_string()),
     }
+    let invalid = |key: &str| format!("missing or invalid `{key}`");
     let string = |key: &str| match json.get(key) {
-        Some(Json::String(value)) => Some(value.clone()),
-        _ => None,
+        Some(Json::String(value)) => Ok(value.clone()),
+        _ => Err(invalid(key)),
     };
+
+    let recorded = string("session")?;
+    if recorded != session {
+        return Err(format!("records session {recorded:?}, not {session:?}"));
+    }
+    if !matches!(json.get("tag"), Some(Json::String(_) | Json::Null)) {
+        return Err(invalid("tag"));
+    }
     let argv = match json.get("argv") {
         Some(Json::Array(items)) => items
             .iter()
             .map(|item| match item {
-                Json::String(arg) => Some(arg.clone()),
-                _ => None,
+                Json::String(arg) => Ok(arg.clone()),
+                _ => Err(invalid("argv")),
             })
-            .collect(),
-        _ => None,
+            .collect::<Result<_, _>>()?,
+        _ => return Err(invalid("argv")),
     };
+    let created_at = string("created_at")?;
+    if !is_utc_timestamp(&created_at) {
+        return Err(invalid("created_at"));
+    }
     let has_hook = match json.get("has_hook") {
-        Some(Json::Bool(has_hook)) => Some(*has_hook),
-        _ => None,
+        Some(Json::Bool(has_hook)) => *has_hook,
+        _ => return Err(invalid("has_hook")),
     };
     Ok(Meta {
-        task: string("task"),
-        cwd: string("cwd"),
+        task: string("task")?,
+        cwd: string("cwd")?,
         argv,
-        created_at: string("created_at"),
+        created_at,
         has_hook,
     })
+}
+
+/// Whether `text` is a real UTC time in the form `utc_timestamp` writes,
+/// `YYYY-MM-DDTHH:MM:SSZ`.
+fn is_utc_timestamp(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let shaped = bytes.len() == 20
+        && bytes.iter().enumerate().all(|(at, byte)| match at {
+            4 | 7 => *byte == b'-',
+            10 => *byte == b'T',
+            13 | 16 => *byte == b':',
+            19 => *byte == b'Z',
+            _ => byte.is_ascii_digit(),
+        });
+    if !shaped {
+        return false;
+    }
+    let number = |range: std::ops::Range<usize>| text[range].parse::<u64>().unwrap_or(u64::MAX);
+    let (year, month, day) = (number(0..4), number(5..7), number(8..10));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days_in_month).contains(&day)
+        && number(11..13) <= 23
+        && number(14..16) <= 59
+        && number(17..19) <= 59
 }
 
 /// The tag a task starts with: `--tag`, else `TMUX_RUN_TAG`.
@@ -4687,24 +4736,24 @@ mod tests {
             "{\"schema\":1,\"session\":\"b_1-2\",\"task\":\"b \\\"x\\\"\",\"tag\":\"pi:\\\"q\\\"\\u0001\u{fffd}\",\"cwd\":\"/w/it's\\n\\\\\u{fffd}\",\"argv\":[\"printf\",\"a\\\"b\\\\c\\nd\\t\",\"\u{fffd}'\"],\"created_at\":\"2026-12-13T17:50:00Z\",\"has_hook\":true}\n"
         );
         assert_eq!(
-            parse_meta(json.as_bytes()).unwrap(),
+            parse_meta(json.as_bytes(), "b_1-2").unwrap(),
             Meta {
-                task: Some("b \"x\"".to_string()),
-                cwd: Some("/w/it's\n\\\u{fffd}".to_string()),
-                argv: Some(vec![
+                task: "b \"x\"".to_string(),
+                cwd: "/w/it's\n\\\u{fffd}".to_string(),
+                argv: vec![
                     "printf".to_string(),
                     "a\"b\\c\nd\t".to_string(),
                     "\u{fffd}'".to_string()
-                ]),
-                created_at: Some("2026-12-13T17:50:00Z".to_string()),
-                has_hook: Some(true),
+                ],
+                created_at: "2026-12-13T17:50:00Z".to_string(),
+                has_hook: true,
             }
         );
 
         let json = launch_meta_json(None, &[OsString::from("true")], false);
         assert!(json.contains("\"tag\":null,"), "{json}");
         assert!(json.ends_with(",\"has_hook\":false}\n"), "{json}");
-        assert_eq!(parse_meta(json.as_bytes()).unwrap().has_hook, Some(false));
+        assert!(!parse_meta(json.as_bytes(), "b_1-2").unwrap().has_hook);
     }
 
     #[test]
@@ -4719,7 +4768,7 @@ mod tests {
             (b"{\"schema\":1}\xff", "not UTF-8"),
         ] {
             assert_eq!(
-                parse_meta(bytes).unwrap_err(),
+                parse_meta(bytes, "b_1-2").unwrap_err(),
                 error,
                 "{}",
                 String::from_utf8_lossy(bytes)
@@ -4728,27 +4777,133 @@ mod tests {
     }
 
     #[test]
-    fn parse_meta_reads_a_field_of_the_wrong_type_as_missing() {
-        let meta = parse_meta(
-            br#"{"schema":1,"task":7,"cwd":null,"argv":["a",1],"created_at":[],"has_hook":"yes","new":{}}"#,
-        )
-        .unwrap();
-        assert_eq!(meta, Meta::default());
-        let meta = parse_meta(br#"{"schema":1,"argv":[],"has_hook":false}"#).unwrap();
-        assert_eq!(meta.argv, Some(Vec::new()));
-        assert_eq!(meta.has_hook, Some(false));
+    fn parse_meta_refuses_a_field_that_is_missing_or_of_the_wrong_type() {
+        let valid = meta_for("b_1-2", false);
+        let without = |key: &str| {
+            let at = valid.find(&format!(",\"{key}\":")).unwrap();
+            let end = valid[at + 1..]
+                .find(",\"")
+                .map_or(valid.len() - 1, |end| at + 1 + end);
+            format!("{}{}", &valid[..at], &valid[end..])
+        };
+        for (meta, error) in [
+            (
+                valid.replace("\"b_1-2\"", "\"other_3-4\""),
+                "records session \"other_3-4\", not \"b_1-2\"",
+            ),
+            (without("session"), "missing or invalid `session`"),
+            (
+                valid.replace(r#""task":"t""#, r#""task":7"#),
+                "missing or invalid `task`",
+            ),
+            (without("task"), "missing or invalid `task`"),
+            (
+                valid.replace(r#""tag":null"#, r#""tag":false"#),
+                "missing or invalid `tag`",
+            ),
+            (without("tag"), "missing or invalid `tag`"),
+            (
+                valid.replace(r#""cwd":"/w""#, r#""cwd":null"#),
+                "missing or invalid `cwd`",
+            ),
+            (without("cwd"), "missing or invalid `cwd`"),
+            (
+                valid.replace(r#"["true"]"#, r#"["true",1]"#),
+                "missing or invalid `argv`",
+            ),
+            (
+                valid.replace(r#"["true"]"#, r#""true""#),
+                "missing or invalid `argv`",
+            ),
+            (without("argv"), "missing or invalid `argv`"),
+            (
+                valid.replace("2026-12-13T17:50:00Z", "yesterday"),
+                "missing or invalid `created_at`",
+            ),
+            (
+                valid.replace(r#""2026-12-13T17:50:00Z""#, "[]"),
+                "missing or invalid `created_at`",
+            ),
+            (without("created_at"), "missing or invalid `created_at`"),
+            (
+                valid.replace(r#""has_hook":false"#, r#""has_hook":"false""#),
+                "missing or invalid `has_hook`",
+            ),
+            (without("has_hook"), "missing or invalid `has_hook`"),
+        ] {
+            assert_eq!(
+                parse_meta(meta.as_bytes(), "b_1-2").unwrap_err(),
+                error,
+                "{meta}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_meta_ignores_keys_schema_one_does_not_define() {
+        let meta = meta_for("b_1-2", true)
+            .replace(r#""tag":null"#, r#""tag":"pi:1","later":{"x":[1]}"#)
+            .replace(r#"["true"]"#, "[]");
+        assert_eq!(
+            parse_meta(meta.as_bytes(), "b_1-2").unwrap(),
+            Meta {
+                task: "t".to_string(),
+                cwd: "/w".to_string(),
+                argv: Vec::new(),
+                created_at: "2026-12-13T17:50:00Z".to_string(),
+                has_hook: true,
+            }
+        );
+    }
+
+    #[test]
+    fn utc_timestamps_must_name_a_real_second() {
+        for valid in [
+            "2026-12-13T17:50:00Z",
+            "2000-02-29T23:59:59Z",
+            "2024-02-29T00:00:00Z",
+            "1970-01-31T00:00:00Z",
+            "2026-04-30T00:00:00Z",
+        ] {
+            assert!(is_utc_timestamp(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "2026-12-13T17:50:00",
+            "2026-12-13T17:50:00+00:00",
+            "2026-12-13 17:50:00Z",
+            "2026-12-13T17:50:00Zx",
+            "2026/12/13T17:50:00Z",
+            "2026-12-13T17-50-00Z",
+            "2026-12-13t17:50:00Z",
+            "2026-12-13T17:50:00z",
+            "+026-12-13T17:50:00Z",
+            "2026-00-13T17:50:00Z",
+            "2026-13-13T17:50:00Z",
+            "2026-12-00T17:50:00Z",
+            "2026-12-32T17:50:00Z",
+            "2026-04-31T17:50:00Z",
+            "2026-02-29T17:50:00Z",
+            "1900-02-29T17:50:00Z",
+            "2026-12-13T24:00:00Z",
+            "2026-12-13T17:60:00Z",
+            "2026-12-13T17:50:60Z",
+        ] {
+            assert!(!is_utc_timestamp(invalid), "{invalid}");
+        }
+        assert!(is_utc_timestamp(&utc_timestamp(SystemTime::now())));
     }
 
     #[test]
     fn read_meta_tells_a_missing_file_from_a_damaged_one() {
         let dir = test_dir("read-meta");
-        assert_eq!(read_meta(&dir).unwrap(), None);
+        assert_eq!(read_meta(&dir, "b_1-2").unwrap(), None);
 
-        fs::write(dir.join("meta.json"), "{\"schema\":1,\"task\":\"t\"}\n").unwrap();
-        assert_eq!(read_meta(&dir).unwrap().unwrap().task.as_deref(), Some("t"));
+        fs::write(dir.join("meta.json"), meta_for("b_1-2", false)).unwrap();
+        assert_eq!(read_meta(&dir, "b_1-2").unwrap().unwrap().task, "t");
 
         fs::write(dir.join("meta.json"), "{\"schema\":").unwrap();
-        let error = read_meta(&dir).unwrap_err();
+        let error = read_meta(&dir, "b_1-2").unwrap_err();
         assert!(error.starts_with("invalid "), "{error}");
         assert!(
             error.ends_with("meta.json: expected a value at byte 10"),
@@ -4757,7 +4912,11 @@ mod tests {
 
         fs::remove_file(dir.join("meta.json")).unwrap();
         fs::create_dir(dir.join("meta.json")).unwrap();
-        assert!(read_meta(&dir).unwrap_err().starts_with("failed to read "));
+        assert!(
+            read_meta(&dir, "b_1-2")
+                .unwrap_err()
+                .starts_with("failed to read ")
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -5091,9 +5250,6 @@ mod tests {
         dir
     }
 
-    const HOOK_META: &str = r#"{"schema":1,"task":"t","cwd":"/w","argv":["true"],"created_at":"2026-12-13T17:50:00Z","has_hook":true}"#;
-    const PLAIN_META: &str = r#"{"schema":1,"task":"t","has_hook":false}"#;
-
     /// A complete schema-1 `meta.json` for `session`.
     fn meta_for(session: &str, has_hook: bool) -> String {
         format!(
@@ -5124,30 +5280,48 @@ mod tests {
     #[test]
     fn inspect_task_reads_state_and_hook_asking_tmux_at_most_once() {
         let root = test_dir("inspect");
-        write_records(&root, "run_1", Some("work\n"), Some(HOOK_META), None);
-        write_records(&root, "done_2", Some("__DONE__:3\n"), Some(HOOK_META), None);
+        write_records(
+            &root,
+            "run_1",
+            Some("work\n"),
+            Some(&hook_meta("run_1")),
+            None,
+        );
+        write_records(
+            &root,
+            "done_2",
+            Some("__DONE__:3\n"),
+            Some(&hook_meta("done_2")),
+            None,
+        );
         write_records(
             &root,
             "ok_3",
             Some("__DONE__:0\n"),
-            Some(HOOK_META),
+            Some(&hook_meta("ok_3")),
             Some("0\n"),
         );
         write_records(
             &root,
             "bad_4",
             Some("__DONE__:0\n"),
-            Some(HOOK_META),
+            Some(&hook_meta("bad_4")),
             Some("12"),
         );
         write_records(
             &root,
             "plain_5",
             Some("__DONE__:1\n"),
-            Some(PLAIN_META),
+            Some(&meta_for("plain_5", false)),
             None,
         );
-        write_records(&root, "plain_6", Some("work\n"), Some(PLAIN_META), None);
+        write_records(
+            &root,
+            "plain_6",
+            Some("work\n"),
+            Some(&meta_for("plain_6", false)),
+            None,
+        );
         write_records(&root, "old_7", Some("__DONE__:2\n"), None, None);
 
         use HookStatus as H;
@@ -5181,7 +5355,7 @@ mod tests {
             &root,
             "t_1",
             Some("__DONE__:0\n"),
-            Some(HOOK_META),
+            Some(&hook_meta("t_1")),
             Some("1\n"),
         );
         fs::write(dir.join("ended_at"), "2026-12-13T17:51:00Z\n").unwrap();
@@ -5193,11 +5367,11 @@ mod tests {
             TaskStatus {
                 state: SessionState::Done(0),
                 meta: Some(Meta {
-                    task: Some("t".to_string()),
-                    cwd: Some("/w".to_string()),
-                    argv: Some(vec!["true".to_string()]),
-                    created_at: Some("2026-12-13T17:50:00Z".to_string()),
-                    has_hook: Some(true),
+                    task: "t".to_string(),
+                    cwd: "/w".to_string(),
+                    argv: vec!["true".to_string()],
+                    created_at: "2026-12-13T17:50:00Z".to_string(),
+                    has_hook: true,
                 }),
                 tag: Some("pi:1".to_string()),
                 ended_at: Some("2026-12-13T17:51:00Z".to_string()),
@@ -5226,7 +5400,7 @@ mod tests {
             &root,
             "plain_1",
             Some("__DONE__:0\n"),
-            Some(PLAIN_META),
+            Some(&meta_for("plain_1", false)),
             None,
         );
         let old = write_records(&root, "old_2", Some("__DONE__:0\n"), None, None);
@@ -5249,7 +5423,7 @@ mod tests {
     #[test]
     fn inspect_task_rereads_records_that_landed_while_tmux_was_asked() {
         let root = test_dir("inspect-race");
-        let dir = write_records(&root, "t_1", Some("work\n"), Some(HOOK_META), None);
+        let dir = write_records(&root, "t_1", Some("work\n"), Some(&hook_meta("t_1")), None);
 
         // The task finishes, its hook records its outcome and the session
         // ends, all while tmux is asked.
@@ -5331,7 +5505,7 @@ mod tests {
             None
         );
 
-        let dir = write_records(&root, "t_2", Some("work\n"), Some(HOOK_META), None);
+        let dir = write_records(&root, "t_2", Some("work\n"), Some(&hook_meta("t_2")), None);
         let removed = inspect_task(&root, "t_2", || {
             fs::remove_dir_all(&dir).unwrap();
             Ok(false)
@@ -5346,12 +5520,18 @@ mod tests {
     fn inspect_task_fails_on_a_tmux_failure_or_a_damaged_record() {
         let root = test_dir("inspect-error");
         write_records(&root, "run_1", Some("work\n"), None, None);
-        write_records(&root, "hook_2", Some("__DONE__:0\n"), Some(HOOK_META), None);
+        write_records(
+            &root,
+            "hook_2",
+            Some("__DONE__:0\n"),
+            Some(&hook_meta("hook_2")),
+            None,
+        );
         write_records(
             &root,
             "bad_3",
             Some("__DONE__:0\n"),
-            Some(HOOK_META),
+            Some(&hook_meta("bad_3")),
             Some("ok\n"),
         );
         write_records(&root, "bad_4", Some("__DONE__:0\n"), Some("{"), None);
@@ -5359,7 +5539,7 @@ mod tests {
             &root,
             "bad_5",
             Some("__DONE__:0\n"),
-            Some(HOOK_META),
+            Some(&hook_meta("bad_5")),
             Some("256"),
         );
 
@@ -5388,11 +5568,11 @@ mod tests {
         TaskStatus {
             state: SessionState::Done(4),
             meta: Some(Meta {
-                task: Some("t \"q\"".to_string()),
-                cwd: Some("/w/a\nb".to_string()),
-                argv: Some(vec!["printf".to_string(), "a'b\tc".to_string()]),
-                created_at: Some("2026-12-13T17:50:00Z".to_string()),
-                has_hook: Some(true),
+                task: "t \"q\"".to_string(),
+                cwd: "/w/a\nb".to_string(),
+                argv: vec!["printf".to_string(), "a'b\tc".to_string()],
+                created_at: "2026-12-13T17:50:00Z".to_string(),
+                has_hook: true,
             }),
             tag: Some("pi:\"1\"".to_string()),
             ended_at: Some("2026-12-13T17:51:00Z".to_string()),

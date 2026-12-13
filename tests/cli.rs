@@ -1862,3 +1862,55 @@ fn status_reports_hook_outcomes_from_real_sessions() {
         mask_timestamps(json, &["\"created_at\":\"", "\"ended_at\":\""]);
     }
 }
+
+#[test]
+fn status_refuses_a_meta_json_that_does_not_describe_the_task() {
+    let fake = Scripted::new();
+    let valid = |session: &str| -> String {
+        format!(
+            r#"{{"schema":1,"session":"{session}","task":"t","tag":null,"cwd":"/w","argv":["true"],"created_at":"2026-12-13T17:50:00Z","has_hook":false,"added_later":[1]}}"#
+        )
+    };
+    let cases = [
+        ("ok_1-1", valid("ok_1-1")),
+        ("other_2-2", valid("ok_1-1")),
+        (
+            "hook_3-3",
+            valid("hook_3-3").replace(r#""has_hook":false"#, r#""has_hook":"false""#),
+        ),
+        (
+            "task_4-4",
+            valid("task_4-4").replace(r#""task":"t""#, r#""task":7"#),
+        ),
+        (
+            "argv_5-5",
+            valid("argv_5-5").replace(r#"["true"]"#, r#"["true",1]"#),
+        ),
+        (
+            "tag_6-6",
+            valid("tag_6-6").replace(r#""tag":null"#, r#""tag":false"#),
+        ),
+        (
+            "when_7-7",
+            valid("when_7-7").replace("2026-12-13T17:50:00Z", "2026-02-30T17:50:00Z"),
+        ),
+        ("cwd_8-8", valid("cwd_8-8").replace(r#""cwd":"/w","#, "")),
+    ];
+    for (name, meta) in &cases {
+        fake.task(name, "__DONE__:0\n", None);
+        std::fs::write(fake.state().join(name).join("meta.json"), meta).unwrap();
+    }
+
+    let ok = fake.run("none", &["status", "--json", "ok_1-1"]);
+    assert!(
+        stdout_of(&ok).contains("\"hook_status\":\"none\""),
+        "unknown keys are ignored"
+    );
+    for (name, _) in &cases[1..] {
+        let output = fake.run("none", &["status", "--json", name]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{name}: {stderr}");
+        assert!(output.stdout.is_empty(), "{name}");
+        assert!(stderr.contains("meta.json"), "{name}: {stderr}");
+    }
+}
