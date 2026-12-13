@@ -1001,8 +1001,11 @@ fn unique_suffix_is_unique_across_threads() {
 }
 
 /// A scripted stand-in for tmux on `PATH`. Every call appends its arguments as
-/// one line to `$FAKE_TMUX_CALLS`. `new-session` and `kill-session` succeed
-/// without running anything. `list-sessions` follows `$FAKE_TMUX_LIST`: `none`
+/// one line to `$FAKE_TMUX_CALLS`. `new-session` succeeds without running
+/// anything. `kill-session` follows the file `$FAKE_TMUX_KILL`: `fail` fails
+/// and leaves the live sessions alone, `gone` fails because the session already
+/// exited (it empties `$FAKE_TMUX_LIVE`), and anything else succeeds without
+/// changing `$FAKE_TMUX_LIVE`. `list-sessions` follows `$FAKE_TMUX_LIST`: `none`
 /// answers as tmux does with no server running, `fail` as an unexpected tmux
 /// error, and anything else prints the file `$FAKE_TMUX_LIVE` (one session
 /// name per line) as the live sessions.
@@ -1017,7 +1020,13 @@ fn scripted_tmux_path(dir: &Path) -> std::ffi::OsString {
         "#!/bin/sh\n\
          printf '%s\\n' \"$*\" >> \"$FAKE_TMUX_CALLS\"\n\
          case \"$1\" in\n\
-         \x20 new-session|kill-session) exit 0 ;;\n\
+         \x20 new-session) exit 0 ;;\n\
+         \x20 kill-session)\n\
+         \x20   case \"$(cat \"$FAKE_TMUX_KILL\" 2>/dev/null)\" in\n\
+         \x20     fail) echo 'fake kill failed' >&2; exit 1 ;;\n\
+         \x20     gone) : > \"$FAKE_TMUX_LIVE\"; echo \"can't find session: $3\" >&2; exit 1 ;;\n\
+         \x20     *) exit 0 ;;\n\
+         \x20   esac ;;\n\
          \x20 list-sessions)\n\
          \x20   case \"$FAKE_TMUX_LIST\" in\n\
          \x20     none) echo 'no server running on /tmp/fake/default' >&2; exit 1 ;;\n\
@@ -1083,6 +1092,7 @@ impl Scripted {
             .env("FAKE_TMUX_CALLS", self.dir.join("calls"))
             .env("FAKE_TMUX_LIST", list_mode)
             .env("FAKE_TMUX_LIVE", self.dir.join("live"))
+            .env("FAKE_TMUX_KILL", self.dir.join("kill"))
             .args(args)
             .output()
             .expect("failed to run tmux-run")
@@ -1334,4 +1344,85 @@ fn list_tag_filter_usage_errors_exit_2() {
         let output = fake.run("none", args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
     }
+}
+
+/// `rm --force` on a task tmux lists as live, with `kill-session` behaving as
+/// `kill_mode` says (see `scripted_tmux_path`). Returns the output, the tmux
+/// calls, and whether the task's state is still there.
+fn rm_force_with(kill_mode: &str) -> (std::process::Output, Vec<String>, bool) {
+    let fake = Scripted::new();
+    fake.task("run_1-1", "work\n", None);
+    std::fs::write(fake.dir.join("live"), "run_1-1\n").unwrap();
+    std::fs::write(fake.dir.join("kill"), kill_mode).unwrap();
+
+    let rm = fake.run("live", &["rm", "run_1-1", "--force"]);
+    (rm, fake.calls(), fake.state().join("run_1-1").exists())
+}
+
+#[test]
+fn rm_force_kills_the_session_then_removes_the_state() {
+    // The fake leaves the session listed after a successful kill, so success
+    // alone must be enough; no second look at tmux is needed.
+    let (rm, calls, kept) = rm_force_with("ok");
+
+    assert_eq!(
+        rm.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&rm.stderr)
+    );
+    assert_eq!(
+        calls,
+        [
+            "list-sessions -F #{session_name}",
+            "kill-session -t =run_1-1"
+        ]
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&rm.stdout),
+        "removed run_1-1 (killed running session)\n"
+    );
+    assert!(!kept);
+}
+
+#[test]
+fn rm_force_fails_when_the_session_survives_a_failed_kill() {
+    let (rm, calls, kept) = rm_force_with("fail");
+    let stderr = String::from_utf8_lossy(&rm.stderr);
+
+    assert_eq!(rm.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("failed to kill session run_1-1: fake kill failed"),
+        "{stderr}"
+    );
+    assert_eq!(
+        calls,
+        [
+            "list-sessions -F #{session_name}",
+            "kill-session -t =run_1-1",
+            "list-sessions -F #{session_name}"
+        ]
+    );
+    assert!(kept, "a task whose session survived keeps its state");
+}
+
+#[test]
+fn rm_force_tolerates_a_session_that_exited_before_the_kill() {
+    let (rm, calls, kept) = rm_force_with("gone");
+
+    assert_eq!(
+        rm.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&rm.stderr)
+    );
+    assert_eq!(
+        calls,
+        [
+            "list-sessions -F #{session_name}",
+            "kill-session -t =run_1-1",
+            "list-sessions -F #{session_name}"
+        ]
+    );
+    assert!(!kept);
 }
