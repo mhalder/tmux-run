@@ -142,6 +142,25 @@ struct WaitCli {
 #[derive(Debug, PartialEq, Eq)]
 struct ListCli {
     json: bool,
+    tag: Option<TagFilter>,
+}
+
+/// Which tasks `list` keeps, by the tag shown in its output. An untagged task
+/// never matches.
+#[derive(Debug, PartialEq, Eq)]
+enum TagFilter {
+    Exact(String),
+    Prefix(String),
+}
+
+impl TagFilter {
+    fn matches(&self, tag: Option<&str>) -> bool {
+        match (self, tag) {
+            (TagFilter::Exact(wanted), Some(tag)) => tag == wanted,
+            (TagFilter::Prefix(prefix), Some(tag)) => tag.starts_with(prefix.as_str()),
+            (_, None) => false,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -311,7 +330,12 @@ fn run_wait(wait: &WaitCli) -> Result<i32, String> {
 
 fn run_list(cli: &ListCli) -> Result<i32, String> {
     let root = state_root();
-    let entries = list_entries(&root, list_sessions_in(&root, None), live_sessions)?;
+    let entries = list_entries(
+        &root,
+        list_sessions_in(&root, None),
+        cli.tag.as_ref(),
+        live_sessions,
+    )?;
 
     if cli.json {
         let objects: Vec<String> = entries
@@ -342,9 +366,9 @@ struct ListEntry {
     tag: Option<String>,
 }
 
-/// The `list` entries for `names` under `root`. `live` is asked at most once,
-/// and only when a task has no marker, so listing finished tasks never runs
-/// tmux. It is called after `names` was scanned: a scanned task has a log,
+/// The `list` entries for `names` under `root` whose tag passes `filter`.
+/// `live` is asked at most once, and only when a kept task has no marker, so
+/// listing finished tasks, or filtering down to them, never runs tmux. It is called after `names` was scanned: a scanned task has a log,
 /// which exists only once its tmux session has started, so the snapshot cannot
 /// predate a session it is asked about. A task removed after the scan (a
 /// concurrent `rm` or `clean`) reads as no tag and no marker; it is skipped
@@ -352,6 +376,7 @@ struct ListEntry {
 fn list_entries(
     root: &Path,
     names: Vec<String>,
+    filter: Option<&TagFilter>,
     live: impl FnOnce() -> Result<HashSet<String>, String>,
 ) -> Result<Vec<ListEntry>, String> {
     let mut found = Vec::with_capacity(names.len());
@@ -360,6 +385,11 @@ fn list_entries(
         // The tag is read before the marker, so a removal between the two
         // still leaves the log missing below.
         let tag = read_tag(&dir)?;
+        if let Some(filter) = filter
+            && !filter.matches(tag.as_deref())
+        {
+            continue;
+        }
         let log = dir.join("output.log");
         let marker = read_done_marker(&log)?;
         if marker.is_none() && !log.is_file() {
@@ -923,21 +953,43 @@ fn parse_wait(
     }))
 }
 
-fn parse_list(args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
+fn parse_list(mut args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
     let mut json = false;
+    let mut tag: Option<TagFilter> = None;
 
-    for arg in args {
+    while let Some(arg) = args.next() {
         let arg = arg
             .into_string()
             .map_err(|_| "arguments must be valid UTF-8".to_string())?;
-        match arg.as_str() {
-            "--json" => json = true,
+        let filter: fn(String) -> TagFilter = match arg.as_str() {
+            "--json" => {
+                json = true;
+                continue;
+            }
             "--help" | "-h" => return Ok(CliAction::Help),
+            "--tag" => TagFilter::Exact,
+            "--tag-prefix" => TagFilter::Prefix,
             other => return Err(format!("unexpected argument for list: {other}")),
+        };
+        let value = args
+            .next()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("{arg} needs a value"))?
+            .into_string()
+            .map_err(|_| format!("{arg} value must be valid UTF-8"))?;
+        let filter = filter(value);
+        match &tag {
+            None => tag = Some(filter),
+            Some(previous)
+                if std::mem::discriminant(previous) == std::mem::discriminant(&filter) =>
+            {
+                return Err(format!("{arg} given more than once"));
+            }
+            Some(_) => return Err("--tag and --tag-prefix are mutually exclusive".to_string()),
         }
     }
 
-    Ok(CliAction::List(ListCli { json }))
+    Ok(CliAction::List(ListCli { json, tag }))
 }
 
 fn parse_show_subcommand(mut args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
@@ -2214,7 +2266,10 @@ mod tests {
     fn list_flag_and_show_session_still_parse_alongside_task_fallback() {
         assert_eq!(
             parse_args(["list", "--json"].into_iter().map(OsString::from)).unwrap(),
-            CliAction::List(ListCli { json: true })
+            CliAction::List(ListCli {
+                json: true,
+                tag: None
+            })
         );
 
         let CliAction::Show(show) =
@@ -2666,11 +2721,17 @@ mod tests {
     fn parses_list_subcommand() {
         assert_eq!(
             parse_args(["list"].into_iter().map(OsString::from)).unwrap(),
-            CliAction::List(ListCli { json: false })
+            CliAction::List(ListCli {
+                json: false,
+                tag: None
+            })
         );
         assert_eq!(
             parse_args(["list", "--json"].into_iter().map(OsString::from)).unwrap(),
-            CliAction::List(ListCli { json: true })
+            CliAction::List(ListCli {
+                json: true,
+                tag: None
+            })
         );
         assert_eq!(
             parse_args(["list", "--help"].into_iter().map(OsString::from)).unwrap(),
@@ -3309,7 +3370,7 @@ mod tests {
         write_task(&root, "c_3-3", "work\n");
 
         let mut calls = 0;
-        let entries = list_entries(&root, list_sessions_in(&root, None), || {
+        let entries = list_entries(&root, list_sessions_in(&root, None), None, || {
             calls += 1;
             Ok(names(&["c_3-3"]))
         })
@@ -3325,7 +3386,7 @@ mod tests {
         );
         assert_eq!(entries[1].log, root.join("b_2-2").join("output.log"));
 
-        let finished = list_entries(&root, vec!["b_2-2".to_string()], || {
+        let finished = list_entries(&root, vec!["b_2-2".to_string()], None, || {
             panic!("no unfinished task, so tmux is never asked")
         })
         .unwrap();
@@ -3334,11 +3395,122 @@ mod tests {
             [("b_2-2".to_string(), SessionState::Done(3))]
         );
 
-        let error = list_entries(&root, list_sessions_in(&root, None), || {
+        let error = list_entries(&root, list_sessions_in(&root, None), None, || {
             Err("tmux broke".to_string())
         })
         .unwrap_err();
         assert_eq!(error, "tmux broke");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn list_args(args: &[&str]) -> Result<ListCli, String> {
+        let mut all = vec!["list"];
+        all.extend_from_slice(args);
+        match parse_args(all.into_iter().map(OsString::from))? {
+            CliAction::List(list) => Ok(list),
+            other => panic!("expected list action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_list_tag_filters() {
+        assert_eq!(
+            list_args(&["--tag", "pi:1"]).unwrap(),
+            ListCli {
+                json: false,
+                tag: Some(TagFilter::Exact("pi:1".to_string()))
+            }
+        );
+        assert_eq!(
+            list_args(&["--tag-prefix", "pi:", "--json"]).unwrap(),
+            ListCli {
+                json: true,
+                tag: Some(TagFilter::Prefix("pi:".to_string()))
+            }
+        );
+        assert_eq!(
+            list_args(&["--json", "--tag", "--"]).unwrap().tag,
+            Some(TagFilter::Exact("--".to_string())),
+            "with no `--` after it, a value of `--` is a tag"
+        );
+    }
+
+    #[test]
+    fn rejects_empty_missing_repeated_or_combined_list_tag_filters() {
+        for (args, error) in [
+            (&["--tag", ""][..], "--tag needs a value"),
+            (&["--tag"], "--tag needs a value"),
+            (&["--tag-prefix", ""], "--tag-prefix needs a value"),
+            (&["--tag-prefix"], "--tag-prefix needs a value"),
+            (
+                &["--tag", "a", "--tag-prefix", "b"],
+                "--tag and --tag-prefix are mutually exclusive",
+            ),
+            (
+                &["--tag-prefix", "a", "--tag", "b"],
+                "--tag and --tag-prefix are mutually exclusive",
+            ),
+            (&["--tag", "a", "--tag", "b"], "--tag given more than once"),
+            (
+                &["--tag-prefix", "a", "--tag-prefix", "b"],
+                "--tag-prefix given more than once",
+            ),
+        ] {
+            assert_eq!(list_args(args).unwrap_err(), error, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn tag_filters_match_exactly_or_by_prefix_and_never_an_untagged_task() {
+        let exact = TagFilter::Exact("pi:1".to_string());
+        assert!(exact.matches(Some("pi:1")));
+        assert!(!exact.matches(Some("pi:12")));
+        assert!(!exact.matches(Some("pi:")));
+        assert!(!exact.matches(None));
+
+        let prefix = TagFilter::Prefix("pi:".to_string());
+        assert!(prefix.matches(Some("pi:")));
+        assert!(prefix.matches(Some("pi:12")));
+        assert!(!prefix.matches(Some("p")));
+        assert!(!prefix.matches(Some("xpi:1")));
+        assert!(!prefix.matches(None));
+    }
+
+    #[test]
+    fn list_entries_filter_by_tag_before_asking_tmux() {
+        let root = test_dir("entries-tag");
+        write_task(&root, "a_1-1", "work\n");
+        write_task(&root, "b_2-2", "__DONE__:0\n");
+        write_task(&root, "c_3-3", "work\n");
+        write_task(&root, "d_4-4", "work\n");
+        fs::write(root.join("b_2-2").join("tag"), "pi:1").unwrap();
+        fs::write(root.join("c_3-3").join("tag"), "pi:12").unwrap();
+        fs::write(root.join("d_4-4").join("tag"), "other").unwrap();
+
+        let exact = TagFilter::Exact("pi:1".to_string());
+        let entries = list_entries(&root, list_sessions_in(&root, None), Some(&exact), || {
+            panic!("the only matching task is done, so tmux is never asked")
+        })
+        .unwrap();
+        assert_eq!(
+            entry_states(&entries),
+            [("b_2-2".to_string(), SessionState::Done(0))]
+        );
+        assert_eq!(entries[0].tag.as_deref(), Some("pi:1"));
+
+        let prefix = TagFilter::Prefix("pi:".to_string());
+        let entries = list_entries(&root, list_sessions_in(&root, None), Some(&prefix), || {
+            Ok(names(&["c_3-3"]))
+        })
+        .unwrap();
+        assert_eq!(
+            entry_states(&entries),
+            [
+                ("b_2-2".to_string(), SessionState::Done(0)),
+                ("c_3-3".to_string(), SessionState::Running),
+            ]
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -3356,7 +3528,7 @@ mod tests {
         fs::remove_dir_all(root.join("a_1-1")).unwrap();
         fs::remove_dir_all(root.join("b_2-2")).unwrap();
 
-        let entries = list_entries(&root, scanned_with_b, || {
+        let entries = list_entries(&root, scanned_with_b, None, || {
             panic!("a removed task needs no liveness")
         })
         .unwrap();

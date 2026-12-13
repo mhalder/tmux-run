@@ -1260,3 +1260,57 @@ fn an_empty_tag_flag_is_a_usage_error() {
     assert!(String::from_utf8_lossy(&start.stderr).contains("--tag needs a value"));
     assert_eq!(fake.calls(), Vec::<String>::new(), "nothing started");
 }
+
+#[test]
+fn list_filters_by_exact_tag_or_prefix_without_probing_other_tasks() {
+    let fake = Scripted::new();
+    fake.task("a_1-1", "work\n", Some("pi:1"));
+    fake.task("b_2-2", "__DONE__:0\n", Some("pi:12"));
+    fake.task("c_3-3", "work\n", Some("other"));
+    fake.task("d_4-4", "work\n", None);
+    std::fs::write(fake.dir.join("live"), "a_1-1\n").unwrap();
+
+    let exact = fake.run("live", &["list", "--tag", "pi:12"]);
+    let exact_calls = fake.calls();
+    let prefix = fake.run("live", &["list", "--json", "--tag-prefix", "pi:"]);
+
+    assert!(
+        exact.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exact.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&exact.stdout),
+        format!(
+            "b_2-2\tdone 0\t{}\tpi:12\n",
+            fake.state().join("b_2-2/output.log").display()
+        )
+    );
+    assert_eq!(
+        exact_calls,
+        Vec::<String>::new(),
+        "unrelated unfinished tasks are never probed"
+    );
+    let prefix_out = String::from_utf8_lossy(&prefix.stdout);
+    assert!(prefix.status.success());
+    assert!(
+        prefix_out.starts_with("[{\"session\":\"a_1-1\",\"state\":\"running\""),
+        "{prefix_out}"
+    );
+    assert!(prefix_out.contains("\"session\":\"b_2-2\""), "{prefix_out}");
+    assert!(!prefix_out.contains("c_3-3"), "{prefix_out}");
+    assert!(!prefix_out.contains("d_4-4"), "{prefix_out}");
+}
+
+#[test]
+fn list_tag_filter_usage_errors_exit_2() {
+    let fake = Scripted::new();
+    for args in [
+        &["list", "--tag", ""][..],
+        &["list", "--tag-prefix", ""],
+        &["list", "--tag", "a", "--tag-prefix", "a"],
+    ] {
+        let output = fake.run("none", args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+}
