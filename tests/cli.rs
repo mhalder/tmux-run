@@ -1225,3 +1225,38 @@ fn a_missing_tmux_binary_is_an_error_not_an_ended_task() {
     }
     assert!(fake.state().join("a_1-1").is_dir(), "nothing was removed");
 }
+
+#[test]
+fn the_tag_flag_is_stored_ahead_of_tmux_run_tag() {
+    let fake = Scripted::new();
+    let start = Command::new(env!("CARGO_BIN_EXE_tmux-run"))
+        .env("TMUX_RUN_TAG", "from-env")
+        .env("TMUX_RUN_STATE_DIR", fake.state())
+        .env("PATH", &fake.path)
+        .env("FAKE_TMUX_CALLS", fake.dir.join("calls"))
+        .args(["list", "--tag", "from-flag", "--", "true"])
+        .output()
+        .expect("failed to run tmux-run");
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let session = session_name_from(&start.stdout);
+
+    assert!(session.starts_with("list_"), "a task named list: {session}");
+    assert_eq!(
+        std::fs::read_to_string(fake.state().join(&session).join("tag")).ok(),
+        Some("from-flag".to_string())
+    );
+}
+
+#[test]
+fn an_empty_tag_flag_is_a_usage_error() {
+    let fake = Scripted::new();
+    let start = fake.run("none", &["build", "--tag", "", "--", "true"]);
+
+    assert_eq!(start.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&start.stderr).contains("--tag needs a value"));
+    assert_eq!(fake.calls(), Vec::<String>::new(), "nothing started");
+}

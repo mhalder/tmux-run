@@ -121,6 +121,7 @@ struct Cli {
     task_name: String,
     command: Vec<OsString>,
     on_exit: Option<OsString>,
+    tag: Option<OsString>,
 }
 
 /// A shell command run once the task's marker is written, and where its
@@ -263,7 +264,8 @@ fn run() -> Result<i32, String> {
             Ok(0)
         }
         CliAction::Run(cli) => {
-            start_task(&cli, task_tag(env::var_os(TAG_ENV)).as_deref())?;
+            let tag = launch_tag(cli.tag.clone(), env::var_os(TAG_ENV));
+            start_task(&cli, tag.as_deref())?;
             Ok(0)
         }
         CliAction::Wait(wait) => run_wait(&wait),
@@ -473,6 +475,11 @@ fn show_text_header(name: &str, state: SessionState, log: &Path, tag: Option<&st
         header.push_str(&format!("tag: {}\n", text_field(tag)));
     }
     header
+}
+
+/// The tag a task starts with: `--tag`, else `TMUX_RUN_TAG`.
+fn launch_tag(flag: Option<OsString>, env: Option<OsString>) -> Option<OsString> {
+    flag.or_else(|| task_tag(env))
 }
 
 /// A task's tag from `TMUX_RUN_TAG`; empty or unset means none.
@@ -757,7 +764,7 @@ fn remove_state_dir(paths: &RuntimePaths) {
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, String> {
-    let mut args = args.into_iter().peekable();
+    let mut args = args.into_iter();
     let first = args
         .next()
         .ok_or_else(|| "missing command".to_string())?
@@ -770,27 +777,19 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, Str
     if first == "--version" || first == "-V" {
         return Ok(CliAction::Version);
     }
-    if matches!(first.as_str(), "wait" | "list" | "show" | "clean" | "rm")
-        && args
-            .peek()
-            .is_some_and(|arg| arg.as_os_str() == OsStr::new("--on-exit"))
-    {
-        return parse_run(first, args);
-    }
-    if first == "wait" {
-        return parse_wait_subcommand(args);
-    }
-    if first == "list" {
-        return parse_list(args);
-    }
-    if first == "show" {
-        return parse_show_subcommand(args);
-    }
-    if first == "clean" {
-        return parse_clean(args);
-    }
-    if first == "rm" {
-        return parse_rm_subcommand(args);
+    if matches!(first.as_str(), "wait" | "list" | "show" | "clean" | "rm") {
+        let rest: Vec<OsString> = args.collect();
+        if starts_a_task(&rest) {
+            return parse_run(first, rest.into_iter());
+        }
+        let rest = rest.into_iter();
+        return match first.as_str() {
+            "wait" => parse_wait_subcommand(rest),
+            "list" => parse_list(rest),
+            "show" => parse_show_subcommand(rest),
+            "clean" => parse_clean(rest),
+            _ => parse_rm_subcommand(rest),
+        };
     }
     if first == "completion" {
         return parse_completion(args);
@@ -802,10 +801,19 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, Str
     parse_run(first, args)
 }
 
+/// Whether the arguments after a subcommand's name start a task named after
+/// it instead: zero or more task options (`--on-exit <cmd>`, `--tag <tag>`),
+/// then `--`. No subcommand takes `--`, so `list --tag foo -- <cmd>` is a task
+/// named `list` while `list --tag foo` filters the list.
+fn starts_a_task(rest: &[OsString]) -> bool {
+    let mut options = rest.iter().step_by(2);
+    options
+        .find(|arg| *arg != "--on-exit" && *arg != "--tag")
+        .is_some_and(|arg| arg == "--")
+}
+
 fn parse_wait_subcommand(mut args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
-    // `wait -- <command>` still names a task literally called "wait".
     match args.next() {
-        Some(separator) if separator == "--" => parse_command("wait".to_string(), None, args),
         Some(session) => {
             let session_name = session
                 .into_string()
@@ -825,9 +833,19 @@ fn parse_run(
     }
 
     let mut on_exit = None;
+    let mut tag = None;
     loop {
         match args.next() {
             Some(separator) if separator == "--" => break,
+            Some(flag) if flag == "--tag" => {
+                let value = args
+                    .next()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| "--tag needs a value".to_string())?;
+                if tag.replace(value).is_some() {
+                    return Err("--tag given more than once".to_string());
+                }
+            }
             Some(flag) if flag == "--on-exit" => {
                 let hook = args
                     .next()
@@ -841,12 +859,13 @@ fn parse_run(
         }
     }
 
-    parse_command(task_name, on_exit, args)
+    parse_command(task_name, on_exit, tag, args)
 }
 
 fn parse_command(
     task_name: String,
     on_exit: Option<OsString>,
+    tag: Option<OsString>,
     args: impl Iterator<Item = OsString>,
 ) -> Result<CliAction, String> {
     let command: Vec<OsString> = args.collect();
@@ -858,6 +877,7 @@ fn parse_command(
         task_name,
         command,
         on_exit,
+        tag,
     }))
 }
 
@@ -904,16 +924,6 @@ fn parse_wait(
 }
 
 fn parse_list(args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
-    // `list -- <command>` still names a task literally called "list".
-    let mut args = args.peekable();
-    if args
-        .peek()
-        .is_some_and(|arg| arg.as_os_str() == OsStr::new("--"))
-    {
-        args.next();
-        return parse_command("list".to_string(), None, args);
-    }
-
     let mut json = false;
 
     for arg in args {
@@ -931,9 +941,7 @@ fn parse_list(args: impl Iterator<Item = OsString>) -> Result<CliAction, String>
 }
 
 fn parse_show_subcommand(mut args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
-    // `show -- <command>` still names a task literally called "show".
     match args.next() {
-        Some(separator) if separator == "--" => parse_command("show".to_string(), None, args),
         Some(session) => {
             let session_name = session
                 .into_string()
@@ -988,17 +996,7 @@ fn parse_show(
     }))
 }
 
-fn parse_clean(args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
-    // `clean -- <command>` still names a task literally called "clean".
-    let mut args = args.peekable();
-    if args
-        .peek()
-        .is_some_and(|arg| arg.as_os_str() == OsStr::new("--"))
-    {
-        args.next();
-        return parse_command("clean".to_string(), None, args);
-    }
-
+fn parse_clean(mut args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
     let mut older_than: Option<Duration> = None;
     let mut dry_run = false;
 
@@ -1034,9 +1032,7 @@ fn parse_clean(args: impl Iterator<Item = OsString>) -> Result<CliAction, String
 }
 
 fn parse_rm_subcommand(mut args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
-    // `rm -- <command>` still names a task literally called "rm".
     match args.next() {
-        Some(separator) if separator == "--" => parse_command("rm".to_string(), None, args),
         Some(session) => {
             let session_name = session
                 .into_string()
@@ -2077,6 +2073,83 @@ mod tests {
             assert_eq!(cli.on_exit, Some(OsString::from("echo done")));
             assert_eq!(cli.command, vec![OsString::from("true")]);
         }
+    }
+
+    #[test]
+    fn parses_a_tag_before_the_separator() {
+        let cli = run_args(&["build", "--tag", "pi:1", "--", "cargo"]).unwrap();
+        assert_eq!(cli.task_name, "build");
+        assert_eq!(cli.tag, Some(OsString::from("pi:1")));
+        assert_eq!(cli.on_exit, None);
+        assert_eq!(cli.command, vec![OsString::from("cargo")]);
+
+        let cli = run_args(&["build", "--on-exit", "echo", "--tag", "t", "--", "x"]).unwrap();
+        assert_eq!(cli.tag, Some(OsString::from("t")));
+        assert_eq!(cli.on_exit, Some(OsString::from("echo")));
+        let cli = run_args(&["build", "--tag", "t", "--on-exit", "echo", "--", "x"]).unwrap();
+        assert_eq!(cli.tag, Some(OsString::from("t")));
+        assert_eq!(cli.on_exit, Some(OsString::from("echo")));
+
+        assert_eq!(run_args(&["build", "--", "x"]).unwrap().tag, None);
+        let cli = run_args(&["build", "--", "echo", "--tag", "t"]).unwrap();
+        assert_eq!(cli.tag, None, "after `--` it belongs to the command");
+    }
+
+    #[test]
+    fn rejects_a_missing_empty_or_repeated_tag() {
+        assert_eq!(
+            run_args(&["build", "--tag"]).unwrap_err(),
+            "--tag needs a value"
+        );
+        assert_eq!(
+            run_args(&["build", "--tag", "", "--", "true"]).unwrap_err(),
+            "--tag needs a value"
+        );
+        assert_eq!(
+            run_args(&["build", "--tag", "a", "--tag", "b", "--", "true"]).unwrap_err(),
+            "--tag given more than once"
+        );
+        assert_eq!(
+            run_args(&["list", "--tag", "", "--", "true"]).unwrap_err(),
+            "--tag needs a value"
+        );
+    }
+
+    #[test]
+    fn keeps_reserved_task_names_with_a_tag() {
+        for name in ["wait", "list", "show", "clean", "rm"] {
+            let cli = run_args(&[name, "--tag", "foo", "--", "true"]).unwrap();
+            assert_eq!(cli.task_name, name);
+            assert_eq!(cli.tag, Some(OsString::from("foo")));
+            assert_eq!(cli.command, vec![OsString::from("true")]);
+
+            let cli = run_args(&[name, "--tag", "foo", "--on-exit", "e", "--", "true"]).unwrap();
+            assert_eq!(cli.task_name, name);
+            assert_eq!(cli.tag, Some(OsString::from("foo")));
+            assert_eq!(cli.on_exit, Some(OsString::from("e")));
+
+            let cli = run_args(&[name, "--", "true"]).unwrap();
+            assert_eq!(cli.task_name, name);
+            assert_eq!(cli.tag, None);
+        }
+    }
+
+    #[test]
+    fn the_tag_flag_wins_over_the_environment() {
+        assert_eq!(
+            launch_tag(Some(OsString::from("flag")), Some(OsString::from("env"))),
+            Some(OsString::from("flag"))
+        );
+        assert_eq!(
+            launch_tag(None, Some(OsString::from("env"))),
+            Some(OsString::from("env"))
+        );
+        assert_eq!(launch_tag(None, Some(OsString::new())), None);
+        assert_eq!(
+            launch_tag(Some(OsString::from("flag")), None),
+            Some(OsString::from("flag"))
+        );
+        assert_eq!(launch_tag(None, None), None);
     }
 
     #[test]
