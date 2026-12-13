@@ -381,11 +381,13 @@ struct ListEntry {
 
 /// The `list` entries for `names` under `root` whose tag passes `filter`.
 /// `live` is asked at most once, and only when a kept task has no marker, so
-/// listing finished tasks, or filtering down to them, never runs tmux. It is called after `names` was scanned: a scanned task has a log,
-/// which exists only once its tmux session has started, so the snapshot cannot
-/// predate a session it is asked about. A task removed after the scan (a
+/// listing finished tasks, or filtering down to them, never runs tmux. It is
+/// called after `names` was scanned: a scanned task has a log, which exists
+/// only once its tmux session has started, so the snapshot cannot predate a
+/// session it is asked about. A task removed after the scan (a
 /// concurrent `rm` or `clean`) reads as no tag and no marker; it is skipped
-/// rather than reported as an untagged `ended` task.
+/// rather than reported as an untagged `ended` task, whether it went before
+/// or while tmux was asked.
 fn list_entries(
     root: &Path,
     names: Vec<String>,
@@ -417,22 +419,28 @@ fn list_entries(
         HashSet::new()
     };
 
-    Ok(found
-        .into_iter()
-        .map(|(name, log, tag, marker)| {
-            let state = match marker {
+    let mut entries = Vec::with_capacity(found.len());
+    for (name, log, tag, marker) in found {
+        let state = match marker {
+            Some(status) => SessionState::Done(status),
+            None if live.contains(&name) => SessionState::Running,
+            // Asking tmux takes time: the task may have finished, or been
+            // removed, since its log was read. Read it again before calling
+            // it ended.
+            None => match read_done_marker(&log)? {
                 Some(status) => SessionState::Done(status),
-                None if live.contains(&name) => SessionState::Running,
-                None => SessionState::Ended,
-            };
-            ListEntry {
-                name,
-                state,
-                log,
-                tag,
-            }
-        })
-        .collect())
+                None if log.is_file() => SessionState::Ended,
+                None => continue,
+            },
+        };
+        entries.push(ListEntry {
+            name,
+            state,
+            log,
+            tag,
+        });
+    }
+    Ok(entries)
 }
 
 fn list_json_object(name: &str, state: SessionState, log: &Path, tag: Option<&str>) -> String {
@@ -3589,6 +3597,31 @@ mod tests {
             [
                 ("b_2-2".to_string(), SessionState::Done(0)),
                 ("c_3-3".to_string(), SessionState::Running),
+            ]
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn list_entries_recheck_a_dead_task_after_asking_tmux() {
+        let root = test_dir("entries-probe");
+        write_task(&root, "a_1-1", "work\n");
+        write_task(&root, "b_2-2", "work\n");
+        write_task(&root, "c_3-3", "work\n");
+
+        let entries = list_entries(&root, list_sessions_in(&root, None), None, || {
+            // While tmux is asked: rm removes a, and b finishes.
+            fs::remove_dir_all(root.join("a_1-1")).unwrap();
+            fs::write(root.join("b_2-2").join("output.log"), "work\n__DONE__:4\n").unwrap();
+            Ok(HashSet::new())
+        })
+        .unwrap();
+        assert_eq!(
+            entry_states(&entries),
+            [
+                ("b_2-2".to_string(), SessionState::Done(4)),
+                ("c_3-3".to_string(), SessionState::Ended),
             ]
         );
 
