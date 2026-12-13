@@ -1,10 +1,11 @@
+use std::collections::HashSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Stdio};
+use std::process::{self, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -308,27 +309,85 @@ fn run_wait(wait: &WaitCli) -> Result<i32, String> {
 
 fn run_list(cli: &ListCli) -> Result<i32, String> {
     let root = state_root();
-    let names = list_sessions_in(&root, None);
+    let entries = list_entries(&root, list_sessions_in(&root, None), live_sessions)?;
 
     if cli.json {
-        let mut objects = Vec::with_capacity(names.len());
-        for name in names {
-            let log = log_path_for(&name);
-            let state = session_state(&log, || session_exists(&name))?;
-            let tag = read_tag(&root.join(&name))?;
-            objects.push(list_json_object(&name, state, &log, tag.as_deref()));
-        }
+        let objects: Vec<String> = entries
+            .iter()
+            .map(|entry| {
+                list_json_object(&entry.name, entry.state, &entry.log, entry.tag.as_deref())
+            })
+            .collect();
         println!("[{}]", objects.join(","));
     } else {
-        for name in names {
-            let log = log_path_for(&name);
-            let state = session_state(&log, || session_exists(&name))?;
-            let tag = read_tag(&root.join(&name))?;
-            println!("{}", list_text_row(&name, state, &log, tag.as_deref()));
+        for entry in &entries {
+            println!(
+                "{}",
+                list_text_row(&entry.name, entry.state, &entry.log, entry.tag.as_deref())
+            );
         }
     }
 
     Ok(0)
+}
+
+/// One task as `list` reports it.
+#[derive(Debug)]
+struct ListEntry {
+    name: String,
+    state: SessionState,
+    log: PathBuf,
+    tag: Option<String>,
+}
+
+/// The `list` entries for `names` under `root`. `live` is asked at most once,
+/// and only when a task has no marker, so listing finished tasks never runs
+/// tmux. It is called after `names` was scanned: a scanned task has a log,
+/// which exists only once its tmux session has started, so the snapshot cannot
+/// predate a session it is asked about. A task removed after the scan (a
+/// concurrent `rm` or `clean`) reads as no tag and no marker; it is skipped
+/// rather than reported as an untagged `ended` task.
+fn list_entries(
+    root: &Path,
+    names: Vec<String>,
+    live: impl FnOnce() -> Result<HashSet<String>, String>,
+) -> Result<Vec<ListEntry>, String> {
+    let mut found = Vec::with_capacity(names.len());
+    for name in names {
+        let dir = root.join(&name);
+        // The tag is read before the marker, so a removal between the two
+        // still leaves the log missing below.
+        let tag = read_tag(&dir)?;
+        let log = dir.join("output.log");
+        let marker = read_done_marker(&log)?;
+        if marker.is_none() && !log.is_file() {
+            continue;
+        }
+        found.push((name, log, tag, marker));
+    }
+
+    let live = if found.iter().any(|(_, _, _, marker)| marker.is_none()) {
+        live()?
+    } else {
+        HashSet::new()
+    };
+
+    Ok(found
+        .into_iter()
+        .map(|(name, log, tag, marker)| {
+            let state = match marker {
+                Some(status) => SessionState::Done(status),
+                None if live.contains(&name) => SessionState::Running,
+                None => SessionState::Ended,
+            };
+            ListEntry {
+                name,
+                state,
+                log,
+                tag,
+            }
+        })
+        .collect())
 }
 
 fn list_json_object(name: &str, state: SessionState, log: &Path, tag: Option<&str>) -> String {
@@ -452,20 +511,33 @@ fn text_field(value: &str) -> String {
 }
 
 fn run_clean(cli: &CleanCli) -> Result<i32, String> {
-    clean_in(&state_root(), cli, SystemTime::now())
+    clean_in(&state_root(), cli, SystemTime::now(), live_sessions)
 }
 
 /// Remove state for every finished task under `root`. A running task is always
 /// kept, whatever `--older-than` says; use `rm --force` to stop and remove one.
-fn clean_in(root: &Path, cli: &CleanCli, now: SystemTime) -> Result<i32, String> {
-    for name in list_sessions_in(root, None) {
-        let dir = root.join(&name);
-        let log = dir.join("output.log");
-        let state = session_state(&log, || session_exists(&name))?;
-        // A marker can precede the hook that keeps the tmux session alive.
-        if state == SessionState::Running || session_exists(&name) {
+/// `live` is asked once, after the scan, as in `list_entries`, and only when
+/// there is a task to consider.
+fn clean_in(
+    root: &Path,
+    cli: &CleanCli,
+    now: SystemTime,
+    live: impl FnOnce() -> Result<HashSet<String>, String>,
+) -> Result<i32, String> {
+    let names = list_sessions_in(root, None);
+    if names.is_empty() {
+        return Ok(0);
+    }
+    let live = live()?;
+    for name in names {
+        // A marker can precede the hook that keeps the tmux session alive, so
+        // a live session is kept whatever its log says.
+        if live.contains(&name) {
             continue;
         }
+        let dir = root.join(&name);
+        let log = dir.join("output.log");
+        let state = session_state(&log, || Ok(false))?;
         if let Some(older_than) = cli.older_than
             && !is_older_than(&log, older_than, now)
         {
@@ -509,7 +581,7 @@ fn remove_in(root: &Path, cli: &RmCli) -> Result<i32, String> {
         return Ok(3);
     }
 
-    let alive = session_exists(name);
+    let alive = session_exists(name)?;
     if alive && !cli.force {
         eprintln!("error: session {name} is running; pass --force to kill it and remove its state");
         return Ok(3);
@@ -541,7 +613,7 @@ fn kill_session(session_name: &str) -> Result<(), String> {
         .map_err(|err| format!("failed to run tmux: {err}"))?;
 
     // Tolerate a race that ended the session first.
-    if output.status.success() || !session_exists(session_name) {
+    if output.status.success() || !session_exists(session_name)? {
         return Ok(());
     }
 
@@ -1155,7 +1227,7 @@ fn poll_until_done<F>(
     timeout: Option<Duration>,
 ) -> Result<WaitOutcome, String>
 where
-    F: FnMut() -> bool,
+    F: FnMut() -> Result<bool, String>,
 {
     let started = Instant::now();
     let mut tick: u32 = 0;
@@ -1165,14 +1237,14 @@ where
             return Ok(WaitOutcome::Completed(status));
         }
 
-        if tick.is_multiple_of(SESSION_CHECK_EVERY) && !session_alive() {
+        if tick.is_multiple_of(SESSION_CHECK_EVERY) && !session_alive()? {
             // The session is gone. Give a final write a moment to land before
             // concluding that no marker will ever arrive.
             thread::sleep(POLL_INTERVAL);
             if let Some(status) = read_done_marker(log_path)? {
                 return Ok(WaitOutcome::Completed(status));
             }
-            if !session_alive() {
+            if !session_alive()? {
                 return Ok(if log_path.exists() {
                     WaitOutcome::EndedWithoutMarker
                 } else {
@@ -1192,16 +1264,58 @@ where
     }
 }
 
-/// `=` forces an exact session name, so an unrelated session whose name is a
-/// prefix cannot answer for this one.
-fn session_exists(session_name: &str) -> bool {
-    Command::new("tmux")
-        .args(["has-session", "-t"])
-        .arg(format!("={session_name}"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+/// Whether tmux has a session named exactly `session_name`. A tmux failure is
+/// an error, never a dead session: reporting a live task as ended would let
+/// `clean` remove it.
+fn session_exists(session_name: &str) -> Result<bool, String> {
+    Ok(live_sessions()?.contains(session_name))
+}
+
+/// What tmux prints, exiting 1, when no server is running: then no session is
+/// alive. `failed to connect` is older tmux; `error connecting` is the socket
+/// directory not existing yet.
+const NO_SERVER_MESSAGES: [&str; 3] =
+    ["no server running", "failed to connect", "error connecting"];
+
+/// The names of every live tmux session, from one `tmux list-sessions` call.
+fn live_sessions() -> Result<HashSet<String>, String> {
+    let output = Command::new("tmux")
+        .args(["list-sessions", "-F", "#{session_name}"])
+        .output()
+        .map_err(|err| format!("failed to run tmux: {err}"))?;
+    parse_live_sessions(output.status.code(), &output.stdout, &output.stderr)
+}
+
+/// Read `tmux list-sessions -F '#{session_name}'`'s result: its lines on
+/// success, nothing when no server is running, and an error for any other
+/// failure. `code` is `None` when tmux was killed by a signal.
+fn parse_live_sessions(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<HashSet<String>, String> {
+    if code == Some(0) {
+        return Ok(String::from_utf8_lossy(stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect());
+    }
+    let stderr = String::from_utf8_lossy(stderr);
+    if code == Some(1)
+        && NO_SERVER_MESSAGES
+            .iter()
+            .any(|message| stderr.contains(message))
+    {
+        return Ok(HashSet::new());
+    }
+    let status = code.map_or_else(
+        || "killed by a signal".to_string(),
+        |code| format!("exit {code}"),
+    );
+    Err(format!(
+        "tmux list-sessions failed ({status}): {}",
+        stderr.trim()
+    ))
 }
 
 /// Read `__DONE__:<status>` from the tail of the log. Only the tail is read:
@@ -1276,11 +1390,14 @@ fn read_done_marker(log_path: &Path) -> Result<Option<u8>, String> {
 
 /// Derive a session's state from its log marker, falling back to tmux liveness.
 /// Liveness is injected so unit tests can avoid shelling out to tmux.
-fn session_state(log_path: &Path, alive: impl FnOnce() -> bool) -> Result<SessionState, String> {
+fn session_state(
+    log_path: &Path,
+    alive: impl FnOnce() -> Result<bool, String>,
+) -> Result<SessionState, String> {
     if let Some(status) = read_done_marker(log_path)? {
         return Ok(SessionState::Done(status));
     }
-    if alive() {
+    if alive()? {
         Ok(SessionState::Running)
     } else {
         Ok(SessionState::Ended)
@@ -1648,6 +1765,7 @@ fn list_sessions_in(root: &Path, prefix: Option<&OsStr>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
 
     /// Two calls that read the same clock tick must still differ: macOS time has
     /// microsecond resolution, so pid and nanos alone are not unique, and two
@@ -2447,24 +2565,24 @@ mod tests {
         let log = dir.join("output.log");
 
         assert_eq!(
-            poll_until_done(&log, || false, None).unwrap(),
+            poll_until_done(&log, || Ok(false), None).unwrap(),
             WaitOutcome::Missing
         );
 
         fs::write(&log, "still running\n").unwrap();
         assert_eq!(
-            poll_until_done(&log, || false, None).unwrap(),
+            poll_until_done(&log, || Ok(false), None).unwrap(),
             WaitOutcome::EndedWithoutMarker
         );
 
         assert_eq!(
-            poll_until_done(&log, || true, Some(Duration::from_millis(200))).unwrap(),
+            poll_until_done(&log, || Ok(true), Some(Duration::from_millis(200))).unwrap(),
             WaitOutcome::TimedOut
         );
 
         fs::write(&log, "done\n__DONE__:0\n").unwrap();
         assert_eq!(
-            poll_until_done(&log, || true, None).unwrap(),
+            poll_until_done(&log, || Ok(true), None).unwrap(),
             WaitOutcome::Completed(0)
         );
 
@@ -2670,22 +2788,37 @@ mod tests {
         let log = dir.join("output.log");
 
         // No marker yet: liveness decides.
-        assert_eq!(session_state(&log, || true).unwrap(), SessionState::Running);
-        assert_eq!(session_state(&log, || false).unwrap(), SessionState::Ended);
+        assert_eq!(
+            session_state(&log, || Ok(true)).unwrap(),
+            SessionState::Running
+        );
+        assert_eq!(
+            session_state(&log, || Ok(false)).unwrap(),
+            SessionState::Ended
+        );
 
         fs::write(&log, "working\n").unwrap();
-        assert_eq!(session_state(&log, || true).unwrap(), SessionState::Running);
-        assert_eq!(session_state(&log, || false).unwrap(), SessionState::Ended);
+        assert_eq!(
+            session_state(&log, || Ok(true)).unwrap(),
+            SessionState::Running
+        );
+        assert_eq!(
+            session_state(&log, || Ok(false)).unwrap(),
+            SessionState::Ended
+        );
 
         // A marker wins regardless of liveness.
         fs::write(&log, "done\n__DONE__:7\n").unwrap();
         assert_eq!(
-            session_state(&log, || false).unwrap(),
+            session_state(&log, || Ok(false)).unwrap(),
             SessionState::Done(7)
         );
 
         fs::write(&log, "__DONE__:oops\n").unwrap();
-        assert_eq!(session_state(&log, || false).unwrap(), SessionState::Ended);
+        assert_eq!(
+            session_state(&log, || Ok(false)).unwrap(),
+            SessionState::Ended
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2804,7 +2937,10 @@ mod tests {
             older_than: None,
             dry_run: true,
         };
-        assert_eq!(clean_in(&root, &dry, SystemTime::now()).unwrap(), 0);
+        assert_eq!(
+            clean_in(&root, &dry, SystemTime::now(), no_live).unwrap(),
+            0
+        );
         assert!(root.join("done_1-1").exists());
         assert!(root.join("ended_2-2").exists());
 
@@ -2812,12 +2948,18 @@ mod tests {
             older_than: None,
             dry_run: false,
         };
-        assert_eq!(clean_in(&root, &real, SystemTime::now()).unwrap(), 0);
+        assert_eq!(
+            clean_in(&root, &real, SystemTime::now(), no_live).unwrap(),
+            0
+        );
         assert!(!root.join("done_1-1").exists());
         assert!(!root.join("ended_2-2").exists());
 
         // Removing again is a no-op, not an error.
-        assert_eq!(clean_in(&root, &real, SystemTime::now()).unwrap(), 0);
+        assert_eq!(
+            clean_in(&root, &real, SystemTime::now(), no_live).unwrap(),
+            0
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -2854,12 +2996,15 @@ mod tests {
             dry_run: false,
         };
         // Fresh mtime: too recent to remove.
-        assert_eq!(clean_in(&root, &cli, SystemTime::now()).unwrap(), 0);
+        assert_eq!(
+            clean_in(&root, &cli, SystemTime::now(), no_live).unwrap(),
+            0
+        );
         assert!(dir.exists());
 
         // An hour later the same session is old enough.
         let later = SystemTime::now() + Duration::from_secs(3601);
-        assert_eq!(clean_in(&root, &cli, later).unwrap(), 0);
+        assert_eq!(clean_in(&root, &cli, later, no_live).unwrap(), 0);
         assert!(!dir.exists());
 
         fs::remove_dir_all(root).unwrap();
@@ -3017,6 +3162,191 @@ mod tests {
         let paths = build_runtime_paths_in(&root, "build").unwrap();
         assert_eq!(paths.tag_path, paths.script_path.with_file_name("tag"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn no_live() -> Result<HashSet<String>, String> {
+        Ok(HashSet::new())
+    }
+
+    fn names(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    #[test]
+    fn list_sessions_output_is_the_live_set() {
+        assert_eq!(
+            parse_live_sessions(Some(0), b"a_1-1\nb_2-2\n", b"").unwrap(),
+            names(&["a_1-1", "b_2-2"])
+        );
+        assert_eq!(
+            parse_live_sessions(Some(0), b"", b"").unwrap(),
+            HashSet::new()
+        );
+    }
+
+    #[test]
+    fn no_tmux_server_is_an_empty_live_set() {
+        for stderr in [
+            "no server running on /tmp/tmux-1000/default\n",
+            "error connecting to /tmp/tmux-1000/default (No such file or directory)\n",
+            "failed to connect to server\n",
+        ] {
+            assert_eq!(
+                parse_live_sessions(Some(1), b"", stderr.as_bytes()).unwrap(),
+                HashSet::new(),
+                "{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_tmux_failure_is_an_error() {
+        let error = parse_live_sessions(Some(1), b"", b"unknown option -F\n").unwrap_err();
+        assert!(error.contains("unknown option -F"), "{error}");
+        assert!(error.contains("exit 1"), "{error}");
+
+        let error = parse_live_sessions(Some(2), b"", b"no server running on /x\n").unwrap_err();
+        assert!(
+            error.contains("exit 2"),
+            "only exit 1 means no server: {error}"
+        );
+
+        let error = parse_live_sessions(None, b"a_1-1\n", b"").unwrap_err();
+        assert!(error.contains("signal"), "{error}");
+    }
+
+    fn write_task(root: &Path, name: &str, log: &str) {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("output.log"), log).unwrap();
+    }
+
+    fn entry_states(entries: &[ListEntry]) -> Vec<(String, SessionState)> {
+        entries
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.state))
+            .collect()
+    }
+
+    #[test]
+    fn list_entries_query_liveness_once_and_only_for_unfinished_tasks() {
+        let root = test_dir("entries");
+        write_task(&root, "a_1-1", "work\n");
+        write_task(&root, "b_2-2", "__DONE__:3\n");
+        write_task(&root, "c_3-3", "work\n");
+
+        let mut calls = 0;
+        let entries = list_entries(&root, list_sessions_in(&root, None), || {
+            calls += 1;
+            Ok(names(&["c_3-3"]))
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            entry_states(&entries),
+            [
+                ("a_1-1".to_string(), SessionState::Ended),
+                ("b_2-2".to_string(), SessionState::Done(3)),
+                ("c_3-3".to_string(), SessionState::Running),
+            ]
+        );
+        assert_eq!(entries[1].log, root.join("b_2-2").join("output.log"));
+
+        let finished = list_entries(&root, vec!["b_2-2".to_string()], || {
+            panic!("no unfinished task, so tmux is never asked")
+        })
+        .unwrap();
+        assert_eq!(
+            entry_states(&finished),
+            [("b_2-2".to_string(), SessionState::Done(3))]
+        );
+
+        let error = list_entries(&root, list_sessions_in(&root, None), || {
+            Err("tmux broke".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(error, "tmux broke");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn list_entries_skip_a_task_removed_after_the_scan() {
+        let root = test_dir("entries-gone");
+        write_task(&root, "a_1-1", "work\n");
+        fs::write(root.join("a_1-1").join("tag"), "pi:x").unwrap();
+        let scanned = list_sessions_in(&root, None);
+        write_task(&root, "b_2-2", "__DONE__:0\n");
+        let mut scanned_with_b = scanned.clone();
+        scanned_with_b.push("b_2-2".to_string());
+        // rm or clean removed both between the scan and the reads.
+        fs::remove_dir_all(root.join("a_1-1")).unwrap();
+        fs::remove_dir_all(root.join("b_2-2")).unwrap();
+
+        let entries = list_entries(&root, scanned_with_b, || {
+            panic!("a removed task needs no liveness")
+        })
+        .unwrap();
+        assert!(entries.is_empty(), "{:?}", entry_states(&entries));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clean_keeps_a_live_session_and_propagates_a_tmux_failure() {
+        let root = test_dir("clean-live");
+        write_task(&root, "done_1-1", "ok\n__DONE__:0\n");
+        write_task(&root, "run_2-2", "work\n");
+        let real = CleanCli {
+            older_than: None,
+            dry_run: false,
+        };
+
+        let error = clean_in(&root, &real, SystemTime::now(), || {
+            Err("tmux broke".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(error, "tmux broke");
+        assert!(root.join("done_1-1").exists());
+        assert!(root.join("run_2-2").exists());
+
+        // A marker can precede the hook that keeps the session alive.
+        let mut calls = 0;
+        let live = || {
+            calls += 1;
+            Ok(names(&["done_1-1", "run_2-2"]))
+        };
+        assert_eq!(clean_in(&root, &real, SystemTime::now(), live).unwrap(), 0);
+        assert_eq!(calls, 1);
+        assert!(root.join("done_1-1").exists());
+        assert!(root.join("run_2-2").exists());
+
+        fs::remove_dir_all(root.join("done_1-1")).unwrap();
+        fs::remove_dir_all(root.join("run_2-2")).unwrap();
+        clean_in(&root, &real, SystemTime::now(), || {
+            panic!("nothing to clean, so tmux is never asked")
+        })
+        .unwrap();
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_liveness_error_fails_state_and_wait() {
+        let dir = test_dir("alive-error");
+        let log = dir.join("output.log");
+        fs::write(&log, "work\n").unwrap();
+
+        assert_eq!(
+            session_state(&log, || Err("tmux broke".to_string())).unwrap_err(),
+            "tmux broke"
+        );
+        assert_eq!(
+            poll_until_done(&log, || Err("tmux broke".to_string()), None).unwrap_err(),
+            "tmux broke"
+        );
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn test_dir(label: &str) -> PathBuf {
