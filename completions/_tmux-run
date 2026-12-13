@@ -1,6 +1,6 @@
 #compdef tmux-run
 
-# Subcommands: list show wait clean rm completion __complete
+# Subcommands: list show status wait clean rm completion __complete
 # Top-level options: --help --version
 # Launch options, after a task name: --tag --on-exit
 
@@ -9,7 +9,7 @@ _tmux-run() {
     local i
 
     if (( CURRENT == 2 )); then
-        compadd -- list show wait clean rm completion __complete --help --version
+        compadd -- list show status wait clean rm completion __complete --help --version
         return
     fi
 
@@ -25,6 +25,11 @@ _tmux-run() {
                 return
             fi
             compadd -- --lines --json
+            sessions=("${(@f)$(tmux-run __complete sessions "${words[CURRENT]}" 2>/dev/null)}")
+            compadd -a sessions
+            ;;
+        status)
+            compadd -- --json
             sessions=("${(@f)$(tmux-run __complete sessions "${words[CURRENT]}" 2>/dev/null)}")
             compadd -a sessions
             ;;

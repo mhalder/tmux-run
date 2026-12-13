@@ -1,5 +1,5 @@
 # tmux-run completions for fish
-# Subcommands: list show wait clean rm completion __complete
+# Subcommands: list show status wait clean rm completion __complete
 # Top-level options: --help --version
 # Subcommand flags: --json --tag --tag-prefix --lines --older-than --dry-run --force
 # Launch options, after a task name: --tag --on-exit
@@ -21,12 +21,13 @@ function __tmux_run_launching
     set -l words (commandline -opc)
     test (count $words) -ge 2; or return 1
     string match -q -- '-*' $words[2]; and return 1
-    contains -- $words[2] list show wait clean rm completion __complete; and return 1
+    contains -- $words[2] list show status wait clean rm completion __complete; and return 1
     not contains -- -- $words[3..-1]
 end
 
 complete -c tmux-run -n '__fish_use_subcommand' -a list -d 'List all sessions and their state' -f
 complete -c tmux-run -n '__fish_use_subcommand' -a show -d 'Show a session and the tail of its log' -f
+complete -c tmux-run -n '__fish_use_subcommand' -a status -d 'Show one task\'s state, metadata and hook outcome' -f
 complete -c tmux-run -n '__fish_use_subcommand' -a wait -d 'Wait for a running task' -f
 complete -c tmux-run -n '__fish_use_subcommand' -a clean -d 'Remove state for finished tasks' -f
 complete -c tmux-run -n '__fish_use_subcommand' -a rm -d 'Remove one task and its state' -f
@@ -48,6 +49,9 @@ complete -c tmux-run -n '__tmux_run_using list' -l tag-prefix -r -d 'Only tasks 
 complete -c tmux-run -n '__tmux_run_using show' -l lines -r -d 'Show the last N log lines' -f
 complete -c tmux-run -n '__tmux_run_using show' -l json -d 'Print as JSON' -f
 complete -c tmux-run -n '__tmux_run_using show' -a '(tmux-run __complete sessions (commandline -ct))' -d 'Session name' -f
+
+complete -c tmux-run -n '__tmux_run_using status' -l json -d 'Print as one JSON object' -f
+complete -c tmux-run -n '__tmux_run_using status' -a '(tmux-run __complete sessions (commandline -ct))' -d 'Session name' -f
 
 complete -c tmux-run -n '__tmux_run_using clean' -l older-than -r -d 'Only remove tasks older than this many seconds' -f
 complete -c tmux-run -n '__tmux_run_using clean' -l dry-run -d 'Print what would be removed' -f
