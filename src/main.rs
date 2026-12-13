@@ -2026,9 +2026,12 @@ fn normalize_task_name(task_name: &str) -> String {
 /// before the marker, so a task with a marker has it; each record is a temp
 /// file renamed into place, so a reader never sees half of one, and a failure
 /// to write it is silent, so it never adds to the log or changes the status.
+/// `BASH_ENV` can turn on `errexit` before the script runs; the script turns
+/// it off, and each record ends in `|| true` as well, so neither a failing
+/// command nor a failing record stops the marker.
 fn render_script(command: &[OsString], ended_at: &Path, hook: Option<&Hook>) -> Vec<u8> {
     let mut script = Vec::new();
-    script.extend_from_slice(b"#!/usr/bin/env bash\nset -uo pipefail\ncmd=(");
+    script.extend_from_slice(b"#!/usr/bin/env bash\nset +e -uo pipefail\ncmd=(");
     for arg in command {
         script.push(b' ');
         script.extend_from_slice(&quote_bytes(arg.as_os_str().as_bytes()));
@@ -2058,7 +2061,8 @@ fn render_script(command: &[OsString], ended_at: &Path, hook: Option<&Hook>) -> 
 }
 
 /// One wrapper line that writes `producer`'s stdout to `<path>.tmp` and renames
-/// it to `path`, with every error, a failed redirect included, discarded.
+/// it to `path`, with every error, a failed redirect included, discarded, and
+/// a status that is always 0.
 fn push_atomic_record(script: &mut Vec<u8>, producer: &[u8], path: &Path) {
     let tmp = quote_bytes(&temp_path(path).into_os_string().into_vec());
     script.extend_from_slice(b"{ ");
@@ -2069,7 +2073,7 @@ fn push_atomic_record(script: &mut Vec<u8>, producer: &[u8], path: &Path) {
     script.extend_from_slice(&tmp);
     script.push(b' ');
     script.extend_from_slice(&quote_bytes(path.as_os_str().as_bytes()));
-    script.extend_from_slice(b"; } </dev/null >/dev/null 2>&1\n");
+    script.extend_from_slice(b"; } </dev/null >/dev/null 2>&1 || true\n");
 }
 
 /// `<path>.tmp`, where a record is written before it is renamed to `path`.
@@ -3075,7 +3079,7 @@ mod tests {
             String::from_utf8(render_script(&command, Path::new("/s/ended_at"), None)).unwrap();
         assert!(script.ends_with(
             "\"${cmd[@]}\"\nstatus=$?\n\
-             { date -u '+%Y-%m-%dT%H:%M:%SZ' >'/s/ended_at.tmp' && mv -f '/s/ended_at.tmp' '/s/ended_at'; } </dev/null >/dev/null 2>&1\n\
+             { date -u '+%Y-%m-%dT%H:%M:%SZ' >'/s/ended_at.tmp' && mv -f '/s/ended_at.tmp' '/s/ended_at'; } </dev/null >/dev/null 2>&1 || true\n\
              printf '__DONE__:%s\\n' \"$status\"\nexit \"$status\"\n"
         ));
         assert!(!script.contains("TMUX_RUN_"));
@@ -4913,6 +4917,61 @@ mod tests {
                 "hook.status",
                 "output.log",
                 "run.sh"
+            ]
+        );
+    }
+
+    #[test]
+    fn errexit_from_bash_env_never_stops_the_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = test_dir("errexit");
+        let bash_env = dir.join("env.sh");
+        fs::write(&bash_env, "set -e\n").unwrap();
+        // `mv` into a read-only directory fails after the temp file is
+        // written, the last command of the record's `&&` list.
+        let read_only = dir.join("read-only");
+        fs::create_dir(&read_only).unwrap();
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o555)).unwrap();
+        let log = dir.join("output.log");
+        let hook_log = dir.join("hook.log");
+        let hook = Hook {
+            command: OsStr::new("exit 3"),
+            session: "demo_1-2",
+            log: &log,
+            hook_log: &hook_log,
+            status_file: &read_only,
+        };
+
+        let mut outcomes = Vec::new();
+        for (command, hook) in [
+            (["bash", "-c", "exit 7"], None),
+            (["bash", "-c", "exit 0"], Some(&hook)),
+        ] {
+            let command: Vec<OsString> = command.iter().map(OsString::from).collect();
+            let script_path = dir.join("run.sh");
+            fs::write(&script_path, render_script(&command, &read_only, hook)).unwrap();
+            let status = Command::new("bash")
+                .arg(&script_path)
+                .env("BASH_ENV", &bash_env)
+                .stdout(fs::File::create(&log).unwrap())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            outcomes.push((
+                status.code(),
+                fs::read_to_string(&log).unwrap(),
+                hook_log.exists(),
+            ));
+        }
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(
+            outcomes,
+            [
+                (Some(7), "__DONE__:7\n".to_string(), false),
+                (Some(0), "__DONE__:0\n".to_string(), true),
             ]
         );
     }
