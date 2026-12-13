@@ -5698,6 +5698,54 @@ mod tests {
     }
 
     #[test]
+    fn read_ended_at_returns_the_trimmed_record_or_none() {
+        let dir = test_dir("ended-at");
+        let path = dir.join("ended_at");
+
+        assert_eq!(read_ended_at(&dir), Ok(None), "no record yet");
+
+        fs::write(&path, "2026-12-13T17:51:00Z\n").unwrap();
+        assert_eq!(
+            read_ended_at(&dir),
+            Ok(Some("2026-12-13T17:51:00Z".to_string()))
+        );
+        fs::write(&path, " \t2026-12-13T17:51:00Z \r\n").unwrap();
+        assert_eq!(
+            read_ended_at(&dir),
+            Ok(Some("2026-12-13T17:51:00Z".to_string()))
+        );
+
+        for blank in ["", "\n", " \t\r\n"] {
+            fs::write(&path, blank).unwrap();
+            assert_eq!(read_ended_at(&dir), Ok(None), "{blank:?}");
+        }
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let error = read_ended_at(&dir).unwrap_err();
+        assert!(
+            error.starts_with(&format!("failed to read {}: ", path.display())),
+            "{error}"
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn utc_timestamps_know_which_februaries_have_a_29th() {
+        for (text, valid) in [
+            ("2024-02-29T00:00:00Z", true),
+            ("2000-02-29T00:00:00Z", true),
+            ("2025-02-29T00:00:00Z", false),
+            ("1900-02-29T00:00:00Z", false),
+            ("2025-02-28T23:59:59Z", true),
+            ("2024-02-30T00:00:00Z", false),
+        ] {
+            assert_eq!(is_utc_timestamp(text), valid, "{text}");
+        }
+    }
+
+    #[test]
     fn hook_statuses_have_their_documented_words() {
         assert_eq!(HookStatus::from_code(0), HookStatus::Ok);
         assert_eq!(HookStatus::from_code(1), HookStatus::Failed);
