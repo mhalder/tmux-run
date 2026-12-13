@@ -38,6 +38,7 @@ tmux-run <task-name> [--tag <tag>] [--on-exit <shell-command>] -- <command> [arg
 tmux-run wait <session-name> [--timeout <seconds>]
 tmux-run list [--json] [--tag <tag> | --tag-prefix <prefix>]
 tmux-run show <session-name> [--lines N] [--json]
+tmux-run status [--json] <session-name>
 tmux-run clean [--older-than <seconds>] [--dry-run]
 tmux-run rm <session-name> [--force]
 tmux-run completion <bash|zsh|fish> [--install] [--check]
@@ -63,12 +64,12 @@ tmux-run wait build_1234-5678 --timeout 600
 | 0 | ok |
 | 1 | a `--check` found the file missing or stale |
 | 2 | usage error, or tmux failed (see below) |
-| 3 | `wait` found the session ended with no marker; `show` found no log for the session; `rm` found no state or a running task without `--force` |
+| 3 | `wait` found the session ended with no marker; `show` found no log for the session; `status` found no state for the session; `rm` found no state or a running task without `--force` |
 | 124 | `wait` timed out |
 
 When `wait` finds the marker it exits with the command's recorded exit status rather than one of the codes above.
 
-A task without a marker is `running` or `ended` depending on whether its tmux session is alive. When tmux reports that no server is running, no session is alive. Any other tmux failure, such as `tmux` missing from `PATH`, makes `wait`, `list`, `show`, `clean` and `rm` print `error: ...` and exit 2, rather than report a live task as ended.
+A task without a marker is `running` or `ended` depending on whether its tmux session is alive. When tmux reports that no server is running, no session is alive. Any other tmux failure, such as `tmux` missing from `PATH`, makes `wait`, `list`, `show`, `status`, `clean` and `rm` print `error: ...` and exit 2, rather than report a live task as ended.
 
 ## Run a command when it finishes
 
@@ -140,6 +141,35 @@ In text output a tag's backslashes, tabs, newlines, carriage returns and other c
 
 Both commands are read-only. `list` exits 0 (including when there are no tasks) and `show` exits 0 whenever the log exists; both exit 2 on a usage error or a tmux failure.
 
+## Status of one task
+
+`tmux-run status <session-name>` reports one task without reading its log tail: its state, how it was started, and whether its hook ran. It reads only that task's state directory, and asks tmux about that session only when the answer matters: the task has no marker, or its hook has not recorded an outcome.
+
+```sh
+tmux-run status build_1234-5678
+tmux-run status --json build_1234-5678
+```
+
+`--json` prints one object:
+
+```json
+{"session":"build_1234-5678","task":"build","state":"done","exit_status":0,"tag":null,"cwd":"/home/me/src/app","argv":["cargo","test"],"created_at":"2026-12-13T17:50:00Z","ended_at":"2026-12-13T17:52:31Z","hook_status":"ok","log_present":true,"log":"/home/me/.local/state/tmux-run/build_1234-5678/output.log","hook_log":"/home/me/.local/state/tmux-run/build_1234-5678/hook.log"}
+```
+
+| Field | Value |
+| --- | --- |
+| `state`, `exit_status` | as in `list --json`: `running`, `done` with the recorded status, or `ended` with `null` |
+| `task`, `cwd`, `argv`, `created_at` | the task name, working directory, command and start time (RFC 3339, UTC) recorded when the task started |
+| `tag` | as in `list --json` |
+| `ended_at` | when the command exited (RFC 3339, UTC), or `null` before then or if the session was killed |
+| `hook_status` | `none` without `--on-exit`; `pending` while the command or the hook still runs; `ok` or `failed` by the hook's exit status; `unknown` when the session ended before the hook recorded one, or for a task started before tmux-run recorded hooks |
+| `log_present`, `log` | whether `output.log` exists, and its path |
+| `hook_log` | the path of `hook.log` for a task with a hook, otherwise `null` |
+
+A field with no value is `null`; bytes that are not valid UTF-8 are shown as U+FFFD. A task started by a tmux-run that predates `meta.json` reports `null` for `task`, `cwd`, `argv`, `created_at` and `ended_at`, and `unknown` for `hook_status`; its state, exit status, tag and log are read as usual.
+
+Without `--json`, `status` prints one `key: value` line per field, keyed as in the JSON, escaped as `list` escapes a tag, and leaves out a field with no value; `argv` is shell-quoted. It exits 0 when the task has state, 3 when it has none, and 2 on a usage error, a tmux failure, or a damaged `meta.json` or `hook.status`.
+
 ## Cleanup
 
 State is never removed automatically, so finished tasks accumulate under the state root. `tmux-run clean` removes the state directory of every finished task (state `done` or `ended`); a `running` task is always kept.
@@ -174,7 +204,7 @@ hook log: '<hook-log-path>'          (only with --on-exit)
 
 The marker is appended to the log when the command exits, with the command's exit status.
 
-The task name is normalized for tmux (every character outside ASCII letters, digits, `-`, and `_` becomes `_`) and combined with the process id and a timestamp to make the session name unique. State lives in `<session>/` under `$TMUX_RUN_STATE_DIR` when it is set and non-empty, otherwise in `tmux-run/<session>/` under `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory, holding `run.sh` and `output.log`, `hook.log` for a task with a hook, and `tag` for a tagged task. The command and its arguments are written into `run.sh` with argument boundaries preserved, rather than interpolated directly into the tmux command line. Nothing is removed until `tmux-run clean` or `tmux-run rm` deletes it. `TMUX_RUN_STATE_DIR` lets a test or harness isolate its state without setting `XDG_STATE_HOME`, which tasks and the tmux server would otherwise inherit.
+The task name is normalized for tmux (every character outside ASCII letters, digits, `-`, and `_` becomes `_`) and combined with the process id and a timestamp to make the session name unique. State lives in `<session>/` under `$TMUX_RUN_STATE_DIR` when it is set and non-empty, otherwise in `tmux-run/<session>/` under `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory, holding `run.sh`, `meta.json` and `output.log`, `ended_at` once the command exits, `hook.log` and `hook.status` for a task with a hook, and `tag` for a tagged task. `meta.json` records how the task was started and is written, like `tag`, before the tmux session is created; it, `ended_at` and `hook.status` are each written to a temporary file and renamed into place, so a reader never sees part of one. The command and its arguments are written into `run.sh` with argument boundaries preserved, rather than interpolated directly into the tmux command line. Nothing is removed until `tmux-run clean` or `tmux-run rm` deletes it. `TMUX_RUN_STATE_DIR` lets a test or harness isolate its state without setting `XDG_STATE_HOME`, which tasks and the tmux server would otherwise inherit.
 
 ## Agent skill
 
