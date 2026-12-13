@@ -1762,16 +1762,19 @@ fn session_exists(session_name: &str) -> Result<bool, String> {
 }
 
 /// Whether tmux's stderr, from an exit 1, says no server is running, so no
-/// session is alive. `failed to connect` is older tmux. `error connecting`
+/// session is alive. Each check is anchored to the start of tmux's message,
+/// and a reason to its end, because the socket path between can contain any
+/// text. `failed to connect to server` is older tmux. `error connecting`
 /// counts only for a socket that is missing or refuses connections: any other
 /// reason, such as `Permission denied`, can hide a running server.
 fn means_no_server(stderr: &str) -> bool {
     stderr.lines().any(|line| {
-        line.contains("no server running")
-            || line.contains("failed to connect")
-            || (line.contains("error connecting")
-                && (line.contains("(No such file or directory)")
-                    || line.contains("(Connection refused)")))
+        let line = line.trim();
+        line.starts_with("no server running on ")
+            || line == "failed to connect to server"
+            || (line.starts_with("error connecting to ")
+                && (line.ends_with("(No such file or directory)")
+                    || line.ends_with("(Connection refused)")))
     })
 }
 
@@ -4293,6 +4296,33 @@ mod tests {
                 HashSet::new(),
                 "{stderr}"
             );
+        }
+    }
+
+    #[test]
+    fn a_socket_path_that_quotes_a_no_server_message_is_not_no_server() {
+        // Only the start of tmux's message, and the reason at its end, say
+        // whether a server is running; the socket path between can say
+        // anything.
+        for stderr in [
+            "error connecting to /tmp/no server running/default (Permission denied)\n",
+            "error connecting to /tmp/failed to connect/default (Permission denied)\n",
+            "error connecting to /tmp/(No such file or directory)/default (Permission denied)\n",
+            "error connecting to /tmp/(Connection refused)/default (Permission denied)\n",
+            "couldn't create directory /tmp/no server running on x (Permission denied)\n",
+            "failed to connect to server: Permission denied\n",
+        ] {
+            assert!(!means_no_server(stderr), "{stderr}");
+            let error = parse_live_sessions(Some(1), b"", stderr.as_bytes()).unwrap_err();
+            assert!(error.contains(stderr.trim()), "{error}");
+        }
+        for stderr in [
+            "  no server running on /tmp/tmux-1000/default\n",
+            "error connecting to /tmp/(Permission denied)/default (No such file or directory)\n",
+            "error connecting to /tmp/x/default (Connection refused)\r\n",
+            "failed to connect to server\n",
+        ] {
+            assert!(means_no_server(stderr), "{stderr}");
         }
     }
 
