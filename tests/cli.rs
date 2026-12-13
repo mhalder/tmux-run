@@ -170,6 +170,11 @@ fn wait_reports_recorded_exit_status() {
     );
 
     let session = session_name_from(&start.stdout);
+    let start_stdout = String::from_utf8_lossy(&start.stdout);
+    assert!(
+        start_stdout.contains(&format!("show: tmux-run show '{session}'")),
+        "start prints a show hint: {start_stdout}"
+    );
 
     let wait = Command::new(bin)
         .env_remove("TMUX_RUN_TAG")
