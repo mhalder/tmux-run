@@ -38,7 +38,7 @@ Report the session name, log path, and `tmux-run show` command to the user when 
 
 - The session name is the task name with every character other than ASCII letters, digits, `-`, and `_` replaced by `_`, followed by the process id and a timestamp, so every run gets a new session. Use the printed name; never reconstruct it.
 - The log is `output.log` in a `<session-name>` directory, next to the generated `run.sh`. That directory is under `$TMUX_RUN_STATE_DIR` when it is set and non-empty, otherwise under `tmux-run/` in `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory. Nothing is deleted until you remove it with `tmux-run clean` or `tmux-run rm`.
-- A usage error (no task name, no `--`, or nothing after it; `--on-exit` without a command or given twice; `--tag` empty or given twice; no session name, a session name that is not one tmux-run printed, or a bad `--timeout`) prints `error: ...` and exits 2 without starting or waiting on anything. A tmux failure other than no server running (for example `tmux` missing from `PATH`) also exits 2 with `error: ...` from `wait`, `list`, `show`, `clean` and `rm`, instead of reporting a live task as ended.
+- A usage error (no task name, no `--`, or nothing after it; `--on-exit` without a command or given twice; `--tag` empty or given twice; no session name, a session name that is not one tmux-run printed, or a bad `--timeout`) prints `error: ...` and exits 2 without starting or waiting on anything. A tmux failure other than no server running (for example `tmux` missing from `PATH`) also exits 2 with `error: ...` from `wait`, `list`, `show`, `status`, `clean` and `rm`, instead of reporting a live task as ended.
 
 ## Monitor and finish
 
@@ -90,11 +90,15 @@ tmux-run show <session-name>
 
 It prints the session name, its state, the log path, a `tag:` line for a tagged task, and the last 40 log lines. `--lines N` changes the count; `--json` prints the same as JSON, with a `tag` that is a string or `null`. `show` exits 3 when there is no log for that session name.
 
-Without waiting, a finished task's last log line is `__DONE__:<status>`, the command's exit status. Until it appears, the command is still running, or its session was killed before the command could exit, in which case no marker is written. Check the session directly:
+To check one task's state and whether its hook ran, without its log tail, use:
 
 ```sh
-tmux has-session -t "=<session-name>" 2>/dev/null && echo active || echo ended
+tmux-run status --json <session-name>
 ```
+
+It prints one JSON object: `state` and `exit_status` as in `list --json`, the `task`, `cwd`, `argv` and `created_at` recorded at start, `ended_at` once the command exits, `hook_status`, `log_present`, `log` and `hook_log`. `hook_status` is `none` (no `--on-exit`), `pending` (the command or hook is still running), `ok` or `failed` (the hook's exit status), or `unknown` (the session ended before the hook recorded one, or the task predates this record). Fields with no value are `null`; a task started by an older tmux-run has `null` metadata and an `unknown` hook. Without `--json` it prints the same as `key: value` lines. `status` exits 3 when the session has no state.
+
+Without waiting, a finished task's last log line is `__DONE__:<status>`, the command's exit status. Until it appears, the command is still running, or its session was killed before the command could exit, in which case no marker is written. `tmux-run status <session-name>` tells the two apart: `running` while the session is alive, `ended` once it is gone without a marker.
 
 If a completed session is still present and its state is no longer needed, remove it with tmux-run rather than a bare `tmux kill-session`:
 
