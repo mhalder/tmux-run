@@ -1,8 +1,9 @@
 # tmux-run completions for fish
 # Subcommands: list show status wait clean rm completion __complete
-# Top-level options: --help --version
+# Top-level options: --help --version --name
 # Subcommand flags: --json --tag --tag-prefix --lines --older-than --dry-run --force
 # Launch options, after a task name: --tag --on-exit
+# Without a task name, --name <session> names the session among them
 
 # Only the first word names a subcommand; a later one is an option value
 # (`list --tag clean`) or part of a task's command.
@@ -56,6 +57,16 @@ function __tmux_run_launching
     not contains -- -- $words[3..-1]
 end
 
+# Launch options with no task name, where `--name` names the session, before
+# `--`; with `unnamed`, only while no `--name` is given yet.
+function __tmux_run_naming
+    set -l words (commandline -opc)
+    test (count $words) -ge 2; or return 1
+    contains -- $words[2] --name --tag --on-exit; or return 1
+    contains -- -- $words[2..-1]; and return 1
+    test "$argv[1]" != unnamed; or not contains -- --name $words[2..-1]
+end
+
 complete -c tmux-run -n '__fish_use_subcommand' -a list -d 'List all sessions and their state' -f
 complete -c tmux-run -n '__fish_use_subcommand' -a show -d 'Show a session and the tail of its log' -f
 complete -c tmux-run -n '__fish_use_subcommand' -a status -d 'Show one task\'s state, metadata and hook outcome' -f
@@ -69,6 +80,10 @@ complete -c tmux-run -n '__fish_use_subcommand' -a '--version' -d 'Print version
 
 complete -c tmux-run -n '__tmux_run_launching' -l tag -r -d 'Tag the task for list and show' -f
 complete -c tmux-run -n '__tmux_run_launching' -l on-exit -r -d 'Run a shell command once the task is done' -f
+
+complete -c tmux-run -n '__fish_use_subcommand; or __tmux_run_naming unnamed' -l name -r -d 'Use this session name verbatim' -f
+complete -c tmux-run -n '__tmux_run_naming' -l tag -r -d 'Tag the task for list and show' -f
+complete -c tmux-run -n '__tmux_run_naming' -l on-exit -r -d 'Run a shell command once the task is done' -f
 
 complete -c tmux-run -n '__tmux_run_using wait' -l timeout -r -d 'Give up after this many seconds' -f
 complete -c tmux-run -n '__tmux_run_using wait' -a '(tmux-run __complete sessions (commandline -ct))' -d 'Session name' -f

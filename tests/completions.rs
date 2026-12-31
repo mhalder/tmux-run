@@ -205,3 +205,52 @@ fn fish_still_completes_a_task_named_status() {
     assert!(!has("tmux-run status -- --j", "--json"));
     assert!(!has("tmux-run status -- --", "--on-exit"));
 }
+
+#[test]
+fn bash_completes_run_options_that_name_the_session() {
+    if !installed("bash") {
+        return;
+    }
+    assert_eq!(bash(&["tmux-run", "--n"]), ["--name"]);
+    assert!(bash(&["tmux-run", "--name", ""]).is_empty());
+    assert_eq!(
+        bash(&["tmux-run", "--name", "ci", "-"]),
+        ["--tag", "--on-exit"]
+    );
+    assert_eq!(
+        bash(&["tmux-run", "--tag", "t", "-"]),
+        ["--name", "--tag", "--on-exit"]
+    );
+    assert!(bash(&["tmux-run", "--tag", ""]).is_empty());
+    assert!(bash(&["tmux-run", "--tag", "t", "--name", "ci", "--on-exit", ""]).is_empty());
+    assert!(bash(&["tmux-run", "--name", "ci", "--", "-"]).is_empty());
+    assert_eq!(
+        bash(&["tmux-run", "build", "-"]),
+        ["--tag", "--on-exit"],
+        "a task name takes no --name"
+    );
+    assert!(bash(&["tmux-run", "--help", "-"]).is_empty());
+}
+
+#[test]
+fn fish_completes_run_options_that_name_the_session() {
+    if !installed("fish") {
+        return;
+    }
+    let has = |line: &str, word: &str| fish(line).contains(&word.to_string());
+    assert!(has("tmux-run --n", "--name"), "{:?}", fish("tmux-run --n"));
+    assert!(
+        !has("tmux-run --name ", "list"),
+        "{:?}",
+        fish("tmux-run --name ")
+    );
+    assert!(has("tmux-run --name ci --", "--tag"));
+    assert!(has("tmux-run --name ci --", "--on-exit"));
+    assert!(!has("tmux-run --name ci --", "--name"));
+    assert!(has("tmux-run --tag t --", "--name"));
+    assert!(!has("tmux-run --name ci -- --", "--tag"));
+    assert!(
+        !has("tmux-run build --", "--name"),
+        "a task name takes no --name"
+    );
+}

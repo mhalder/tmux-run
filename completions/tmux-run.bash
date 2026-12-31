@@ -1,7 +1,8 @@
 # bash completion for tmux-run
 # Subcommands: list show status wait clean rm completion __complete
-# Top-level options: --help --version
+# Top-level options: --help --version --name
 # Launch options, after a task name: --tag --on-exit
+# Without a task name, --name <session> names the session among them
 
 _tmux_run() {
     local cur prev
@@ -9,7 +10,7 @@ _tmux_run() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
     local subcommands="list show status wait clean rm completion __complete"
-    local top_options="--help --version"
+    local top_options="--help --version --name"
     local completion_options="--install --check"
     local launch_options="--tag --on-exit"
     local shells="bash zsh fish"
@@ -106,6 +107,35 @@ _tmux_run() {
             ;;
         __complete)
             COMPREPLY=( $(compgen -W "sessions" -- "$cur") )
+            ;;
+        --name|--tag|--on-exit)
+            # Launch options with no task name, where `--name` names the
+            # session: offered once, and nothing after `--`.
+            local named=0
+            for ((i = 1; i < COMP_CWORD; i++)); do
+                case "${COMP_WORDS[i]}" in
+                    --)
+                        COMPREPLY=()
+                        return
+                        ;;
+                    --name)
+                        named=1
+                        ((i++))
+                        ;;
+                    --tag|--on-exit)
+                        ((i++))
+                        ;;
+                esac
+            done
+            if [[ "$prev" == "--name" || "$prev" == "--tag" || "$prev" == "--on-exit" ]]; then
+                COMPREPLY=()
+                return
+            fi
+            local words="$launch_options"
+            if ((!named)); then
+                words="--name $words"
+            fi
+            COMPREPLY=( $(compgen -W "$words" -- "$cur") )
             ;;
         -*)
             COMPREPLY=()

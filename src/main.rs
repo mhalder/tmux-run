@@ -3612,6 +3612,7 @@ mod tests {
                 "--tag",
                 "--tag-prefix",
                 "--on-exit",
+                "--name",
             ] {
                 assert!(
                     script.contains(token),
@@ -3628,6 +3629,7 @@ mod tests {
             "-l tag",
             "-l tag-prefix",
             "-l on-exit",
+            "-l name",
         ] {
             assert!(
                 COMPLETION_FISH.contains(token),

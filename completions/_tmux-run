@@ -1,15 +1,16 @@
 #compdef tmux-run
 
 # Subcommands: list show status wait clean rm completion __complete
-# Top-level options: --help --version
+# Top-level options: --help --version --name
 # Launch options, after a task name: --tag --on-exit
+# Without a task name, --name <session> names the session among them
 
 _tmux-run() {
     local -a sessions
     local i
 
     if (( CURRENT == 2 )); then
-        compadd -- list show status wait clean rm completion __complete --help --version
+        compadd -- list show status wait clean rm completion __complete --help --version --name
         return
     fi
 
@@ -78,6 +79,23 @@ _tmux-run() {
             ;;
         __complete)
             compadd -- sessions
+            ;;
+        --name|--tag|--on-exit)
+            # Launch options with no task name, where `--name` names the
+            # session: offered once, and nothing after `--`.
+            local named=0
+            for (( i = 2; i < CURRENT; i++ )); do
+                case "${words[i]}" in
+                    --) return ;;
+                    --name) named=1; (( i++ )) ;;
+                    --tag|--on-exit) (( i++ )) ;;
+                esac
+            done
+            case "${words[CURRENT-1]}" in
+                --name|--tag|--on-exit) return ;;
+            esac
+            (( named )) || compadd -- --name
+            compadd -- --tag --on-exit
             ;;
         -*)
             ;;
