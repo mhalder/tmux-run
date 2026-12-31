@@ -35,6 +35,7 @@ Prebuilt binaries are published on [GitHub Releases](https://github.com/mhalder/
 
 ```text
 tmux-run <task-name> [--tag <tag>] [--on-exit <shell-command>] -- <command> [args...]
+tmux-run --name <session> [--tag <tag>] [--on-exit <shell-command>] -- <command> [args...]
 tmux-run wait <session-name> [--timeout <seconds>]
 tmux-run list [--json] [--tag <tag> | --tag-prefix <prefix>]
 tmux-run show <session-name> [--lines N] [--json]
@@ -63,13 +64,26 @@ tmux-run wait build_1234-5678 --timeout 600
 | --------- | ------- |
 | 0 | ok |
 | 1 | a `--check` found the file missing or stale |
-| 2 | usage error, or tmux failed (see below) |
+| 2 | usage error, a `--name` that is taken, or tmux failed (see below) |
 | 3 | `wait` found the session ended with no marker; `show` found no log for the session; `status` found no state for the session; `rm` found no state or a running task without `--force` |
 | 124 | `wait` timed out |
 
 When `wait` finds the marker it exits with the command's recorded exit status rather than one of the codes above.
 
 A task without a marker is `running` or `ended` depending on whether its tmux session is alive. When tmux reports that no server is running, no session is alive. Any other tmux failure, such as `tmux` missing from `PATH`, makes `wait`, `list`, `show`, `status`, `clean` and `rm` print `error: ...` and exit 2, rather than report a live task as ended.
+
+## Name the session
+
+`--name <session>` starts a task under exactly that session name, in place of a `<task-name>`, so a caller can know the name before the task starts:
+
+```sh
+tmux-run --name ci-build --tag pi:1234 -- cargo test
+tmux-run wait ci-build --timeout 600
+```
+
+It goes before `--`, in any order among `--tag` and `--on-exit`, and cannot be combined with a `<task-name>` or given twice. The name is used verbatim, not normalized or suffixed, so it must already be a valid session name: ASCII letters, digits, `-` and `_`, at most 128 bytes. A name that is taken is refused with exit 2 and nothing is touched: tmux-run asks tmux first and refuses a name a live tmux session holds, then creates the task's state directory and refuses a name that already has tmux-run state, such as a finished task not yet removed with `rm` or `clean`.
+
+Names starting with `_keeper-` are reserved for private tmux server keeper sessions: tmux-run refuses a `--name` or a `<task-name>` that starts with it, so it never collides with or manages one.
 
 ## Run a command when it finishes
 
@@ -204,7 +218,7 @@ hook log: '<hook-log-path>'          (only with --on-exit)
 
 The marker is appended to the log when the command exits, with the command's exit status.
 
-The task name is normalized for tmux (every character outside ASCII letters, digits, `-`, and `_` becomes `_`) and combined with the process id and a timestamp to make the session name unique. State lives in `<session>/` under `$TMUX_RUN_STATE_DIR` when it is set and non-empty, otherwise in `tmux-run/<session>/` under `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory, holding `run.sh`, `meta.json` and `output.log`, `ended_at` once the command exits, `hook.log` and `hook.status` for a task with a hook, and `tag` for a tagged task. `meta.json` records how the task was started and is written, like `tag`, before the tmux session is created; it, `ended_at` and `hook.status` are each written to a temporary file and renamed into place, so a reader never sees part of one. The command and its arguments are written into `run.sh` with argument boundaries preserved, rather than interpolated directly into the tmux command line. Nothing is removed until `tmux-run clean` or `tmux-run rm` deletes it. `TMUX_RUN_STATE_DIR` lets a test or harness isolate its state without setting `XDG_STATE_HOME`, which tasks and the tmux server would otherwise inherit.
+The task name is normalized for tmux (every character outside ASCII letters, digits, `-`, and `_` becomes `_`) and combined with the process id and a timestamp to make the session name unique; a `--name` is the session name as given. State lives in `<session>/` under `$TMUX_RUN_STATE_DIR` when it is set and non-empty, otherwise in `tmux-run/<session>/` under `$XDG_STATE_HOME`, then `~/.local/state`, then the system temp directory, holding `run.sh`, `meta.json` and `output.log`, `ended_at` once the command exits, `hook.log` and `hook.status` for a task with a hook, and `tag` for a tagged task. `meta.json` records how the task was started and is written, like `tag`, before the tmux session is created; it, `ended_at` and `hook.status` are each written to a temporary file and renamed into place, so a reader never sees part of one. The command and its arguments are written into `run.sh` with argument boundaries preserved, rather than interpolated directly into the tmux command line. Nothing is removed until `tmux-run clean` or `tmux-run rm` deletes it. `TMUX_RUN_STATE_DIR` lets a test or harness isolate its state without setting `XDG_STATE_HOME`, which tasks and the tmux server would otherwise inherit.
 
 ## Agent skill
 
