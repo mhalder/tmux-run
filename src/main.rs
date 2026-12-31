@@ -34,6 +34,7 @@ const COMPLETION_FISH: &str = include_str!("../completions/tmux-run.fish");
 
 const HELP: &str =
     "Usage: tmux-run <task-name> [--tag <tag>] [--on-exit <shell-command>] -- <command> [args...]
+       tmux-run --name <session> [--tag <tag>] [--on-exit <shell-command>] -- <command> [args...]
        tmux-run wait <session-name> [--timeout <seconds>]
        tmux-run list [--json] [--tag <tag> | --tag-prefix <prefix>]
        tmux-run show <session-name> [--lines <n>] [--json]
@@ -50,6 +51,9 @@ with that status.
 
 Run arguments:
   <task-name>          Name used to build the tmux session name
+  --name <session>     Use <session> verbatim as the session name, instead of a
+                       <task-name>: ASCII letters, digits, - and _; refused if
+                       a tmux session or tmux-run state by that name exists
   --tag <tag>          Store <tag> with the task for list and show; overrides
                        TMUX_RUN_TAG
   --on-exit <cmd>      Run <cmd> under bash once the marker is written, with
@@ -57,6 +61,8 @@ Run arguments:
                        its output goes to hook.log beside output.log
   --                   Separates tmux-run arguments from the command
   <command> [args...]  Command and arguments to run under bash
+  A <task-name> or <session> starting with _keeper- is refused: the prefix is
+  reserved for private tmux server keeper sessions.
 
 Wait arguments:
   <session-name>       Session name printed by tmux-run
@@ -103,7 +109,8 @@ Exit status:
   124         --timeout elapsed
   3           session ended or never existed without a marker, or no log for a session (show);
               no state for a session (status, rm), or a running task without --force (rm)
-  2           usage error, or tmux failed (other than no server running)
+  2           usage error, a --name that is taken, or tmux failed (other than
+              no server running)
   1           --check found the installed file missing or stale
 
 Examples:
@@ -113,6 +120,7 @@ Examples:
   tmux-run list
   tmux-run list --json
   tmux-run build --tag pi:1234 -- cargo test
+  tmux-run --name ci-build -- cargo test
   tmux-run list --tag-prefix pi:
   tmux-run show build_1234-5678
   tmux-run show build_1234-5678 --lines 20 --json
@@ -142,6 +150,9 @@ enum CliAction {
 #[derive(Debug, PartialEq, Eq)]
 struct Cli {
     task_name: String,
+    /// `task_name` came from `--name` and is the session name itself, not a
+    /// base for one.
+    exact: bool,
     command: Vec<OsString>,
     on_exit: Option<OsString>,
     tag: Option<OsString>,
@@ -294,6 +305,9 @@ fn main() {
             eprintln!("error: {err}");
             eprintln!(
                 "usage: tmux-run <task-name> [--tag <tag>] [--on-exit <shell-command>] -- <command> [args...]"
+            );
+            eprintln!(
+                "       tmux-run --name <session> [--tag <tag>] [--on-exit <shell-command>] -- <command> [args...]"
             );
             eprintln!("       tmux-run wait <session-name> [--timeout <seconds>]");
             eprintln!("       tmux-run list [--json] [--tag <tag> | --tag-prefix <prefix>]");
@@ -1123,8 +1137,12 @@ fn start_task(cli: &Cli, tag: Option<&OsStr>) -> Result<(), String> {
     // Read before any state exists, so a failure leaves nothing behind.
     let cwd =
         env::current_dir().map_err(|err| format!("failed to read the current directory: {err}"))?;
-    let paths = build_runtime_paths(&cli.task_name)
-        .map_err(|err| format!("failed to prepare paths: {err}"))?;
+    let paths = if cli.exact {
+        claim_session(&cli.task_name)?
+    } else {
+        build_runtime_paths(&cli.task_name)
+            .map_err(|err| format!("failed to prepare paths: {err}"))?
+    };
     let hook = cli.on_exit.as_deref().map(|command| Hook {
         command,
         session: &paths.session_name,
@@ -1280,7 +1298,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, Str
     ) {
         let rest: Vec<OsString> = args.collect();
         if starts_a_task(&rest) {
-            return parse_run(first, rest.into_iter());
+            return parse_run(Some(first), rest.into_iter());
         }
         let rest = rest.into_iter();
         return match first.as_str() {
@@ -1292,6 +1310,16 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, Str
             _ => parse_rm_subcommand(rest),
         };
     }
+    if matches!(first.as_str(), "--name" | "--tag" | "--on-exit") {
+        let options: Vec<OsString> = std::iter::once(OsString::from(&first))
+            .chain(args)
+            .collect();
+        if gives_a_name(&options) {
+            return parse_run(None, options.into_iter());
+        }
+        // A task named `--tag` or `--on-exit`, as before `--name` existed.
+        return parse_run(Some(first), options.into_iter().skip(1));
+    }
     if first == "completion" {
         return parse_completion(args);
     }
@@ -1299,18 +1327,62 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, Str
         return parse_complete(args);
     }
 
-    parse_run(first, args)
+    parse_run(Some(first), args)
 }
 
 /// Whether the arguments after a subcommand's name start a task named after
-/// it instead: zero or more task options (`--on-exit <cmd>`, `--tag <tag>`),
-/// then `--`. No subcommand takes `--`, so `list --tag foo -- <cmd>` is a task
-/// named `list` while `list --tag foo` filters the list.
+/// it instead: zero or more run options (`--on-exit <cmd>`, `--tag <tag>`,
+/// `--name <session>`), then `--`. No subcommand takes `--`, so
+/// `list --tag foo -- <cmd>` is a task named `list` while `list --tag foo`
+/// filters the list. A `--name` there is refused by `parse_run`.
 fn starts_a_task(rest: &[OsString]) -> bool {
     let mut options = rest.iter().step_by(2);
     options
-        .find(|arg| *arg != "--on-exit" && *arg != "--tag")
+        .find(|arg| !is_run_option(arg))
         .is_some_and(|arg| arg == "--")
+}
+
+fn is_run_option(arg: &OsStr) -> bool {
+    arg == "--on-exit" || arg == "--tag" || arg == "--name"
+}
+
+/// Whether run options that open the command line include `--name`, so they
+/// start a task without a positional task name. Without one, a leading
+/// `--tag` or `--on-exit` is a task named after it, as before `--name`.
+fn gives_a_name(options: &[OsString]) -> bool {
+    options
+        .iter()
+        .step_by(2)
+        .take_while(|arg| is_run_option(arg))
+        .any(|arg| arg == "--name")
+}
+
+/// The prefix of private tmux server keeper sessions; tmux-run never starts a
+/// task whose name or session name could collide with or manage one.
+const RESERVED_PREFIX: &str = "_keeper-";
+
+fn refuse_reserved(name: &str) -> Result<(), String> {
+    if name.starts_with(RESERVED_PREFIX) {
+        return Err(format!(
+            "{name:?} starts with `{RESERVED_PREFIX}`, which is reserved for tmux server keeper sessions"
+        ));
+    }
+    Ok(())
+}
+
+/// The session name `--name` gives, used verbatim: it must be one tmux-run
+/// would accept from `wait` and the other subcommands, and not reserved.
+fn exact_session_name(value: OsString) -> Result<String, String> {
+    let name = value
+        .into_string()
+        .map_err(|_| "--name must be valid UTF-8".to_string())?;
+    if !is_valid_session_name(&name) {
+        return Err(format!(
+            "invalid session name {name:?}: use ASCII letters, digits, `-` and `_`, at most 128 bytes"
+        ));
+    }
+    refuse_reserved(&name)?;
+    Ok(name)
 }
 
 fn parse_wait_subcommand(mut args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
@@ -1325,19 +1397,37 @@ fn parse_wait_subcommand(mut args: impl Iterator<Item = OsString>) -> Result<Cli
     }
 }
 
+/// Parse a task's run options up to `--`. `task_name` is the positional task
+/// name, or `None` when the options name the session with `--name`.
 fn parse_run(
-    task_name: String,
+    task_name: Option<String>,
     mut args: impl Iterator<Item = OsString>,
 ) -> Result<CliAction, String> {
-    if task_name.is_empty() {
-        return Err("task name must not be empty".to_string());
+    if let Some(task_name) = &task_name {
+        if task_name.is_empty() {
+            return Err("task name must not be empty".to_string());
+        }
+        refuse_reserved(task_name)?;
     }
 
     let mut on_exit = None;
     let mut tag = None;
+    let mut name = None;
     loop {
         match args.next() {
             Some(separator) if separator == "--" => break,
+            Some(flag) if flag == "--name" => {
+                if task_name.is_some() {
+                    return Err("--name cannot be combined with a task name".to_string());
+                }
+                let value = args
+                    .next()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| "--name needs a session name".to_string())?;
+                if name.replace(value).is_some() {
+                    return Err("--name given more than once".to_string());
+                }
+            }
             Some(flag) if flag == "--tag" => {
                 let value = args
                     .next()
@@ -1360,11 +1450,17 @@ fn parse_run(
         }
     }
 
-    parse_command(task_name, on_exit, tag, args)
+    let (task_name, exact) = match (task_name, name) {
+        (Some(task_name), _) => (task_name, false),
+        (None, Some(name)) => (exact_session_name(name)?, true),
+        (None, None) => return Err("missing task name or --name".to_string()),
+    };
+    parse_command(task_name, exact, on_exit, tag, args)
 }
 
 fn parse_command(
     task_name: String,
+    exact: bool,
     on_exit: Option<OsString>,
     tag: Option<OsString>,
     args: impl Iterator<Item = OsString>,
@@ -1376,6 +1472,7 @@ fn parse_command(
 
     Ok(CliAction::Run(Cli {
         task_name,
+        exact,
         command,
         on_exit,
         tag,
@@ -1705,8 +1802,12 @@ fn build_runtime_paths_in(root: &Path, task_name: &str) -> io::Result<RuntimePat
     let session_name = format!("{normalized}_{unique}");
     let dir = root.join(&session_name);
     fs::create_dir_all(&dir)?;
+    Ok(runtime_paths(&dir, session_name))
+}
 
-    Ok(RuntimePaths {
+/// The paths of every record in a task's state directory `dir`.
+fn runtime_paths(dir: &Path, session_name: String) -> RuntimePaths {
+    RuntimePaths {
         session_name,
         script_path: dir.join("run.sh"),
         log_path: dir.join("output.log"),
@@ -1715,7 +1816,42 @@ fn build_runtime_paths_in(root: &Path, task_name: &str) -> io::Result<RuntimePat
         ended_at_path: dir.join("ended_at"),
         tag_path: dir.join("tag"),
         meta_path: dir.join("meta.json"),
+    }
+}
+
+/// Claim `session_name`, from `--name`, for a new task. It is refused while
+/// tmux has a session by that name or tmux-run state for it exists, and
+/// nothing of either is touched: tmux is asked first, so a refused name leaves
+/// no state behind, and the state directory is then created exclusively.
+fn claim_session(session_name: &str) -> Result<RuntimePaths, String> {
+    if session_alive(session_name)? {
+        return Err(format!(
+            "session {session_name} is taken: a tmux session with that name exists"
+        ));
+    }
+    let root = state_root();
+    claim_runtime_paths_in(&root, session_name).map_err(|err| {
+        let dir = root.join(session_name);
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            format!(
+                "session {session_name} is taken: tmux-run state exists at {}",
+                dir.display()
+            )
+        } else {
+            format!("failed to create {}: {err}", dir.display())
+        }
     })
+}
+
+/// Create `root/session_name` for a task started with `--name` and return the
+/// paths into it. Unlike `build_runtime_paths_in` the directory must not
+/// exist yet: it fails with `AlreadyExists` rather than reuse another task's
+/// state.
+fn claim_runtime_paths_in(root: &Path, session_name: &str) -> io::Result<RuntimePaths> {
+    fs::create_dir_all(root)?;
+    let dir = root.join(session_name);
+    fs::create_dir(&dir)?;
+    Ok(runtime_paths(&dir, session_name.to_string()))
 }
 
 /// Where task state lives: `TMUX_RUN_STATE_DIR` as-is, then `tmux-run` under
@@ -5761,6 +5897,136 @@ mod tests {
             .map(HookStatus::word),
             ["none", "pending", "ok", "failed", "unknown"]
         );
+    }
+
+    #[test]
+    fn parses_an_exact_session_name_among_the_run_options() {
+        let cli = run_args(&["--name", "build-1", "--", "cargo"]).unwrap();
+        assert_eq!(cli.task_name, "build-1");
+        assert!(cli.exact);
+        assert_eq!(cli.command, vec![OsString::from("cargo")]);
+        assert_eq!((cli.tag, cli.on_exit), (None, None));
+
+        for args in [
+            ["--name", "n", "--tag", "t", "--on-exit", "e", "--", "x"],
+            ["--tag", "t", "--name", "n", "--on-exit", "e", "--", "x"],
+            ["--on-exit", "e", "--tag", "t", "--name", "n", "--", "x"],
+        ] {
+            let cli = run_args(&args).unwrap();
+            assert_eq!(cli.task_name, "n", "{args:?}");
+            assert!(cli.exact, "{args:?}");
+            assert_eq!(cli.tag, Some(OsString::from("t")), "{args:?}");
+            assert_eq!(cli.on_exit, Some(OsString::from("e")), "{args:?}");
+        }
+
+        assert!(!run_args(&["build", "--", "x"]).unwrap().exact);
+        let cli = run_args(&["build", "--", "echo", "--name", "n"]).unwrap();
+        assert_eq!(
+            cli.task_name, "build",
+            "after `--` it belongs to the command"
+        );
+        assert!(!cli.exact);
+    }
+
+    #[test]
+    fn rejects_a_name_beside_a_task_name_repeated_empty_or_invalid() {
+        let combined = "--name cannot be combined with a task name";
+        assert_eq!(
+            run_args(&["build", "--name", "n", "--", "x"]).unwrap_err(),
+            combined
+        );
+        assert_eq!(
+            run_args(&["build", "--tag", "t", "--name", "n", "--", "x"]).unwrap_err(),
+            combined
+        );
+        for name in ["wait", "list", "show", "status", "clean", "rm"] {
+            assert_eq!(
+                run_args(&[name, "--name", "n", "--", "x"]).unwrap_err(),
+                combined,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            run_args(&["--name", "a", "--name", "b", "--", "x"]).unwrap_err(),
+            "--name given more than once"
+        );
+        assert_eq!(
+            run_args(&["--name"]).unwrap_err(),
+            "--name needs a session name"
+        );
+        assert_eq!(
+            run_args(&["--name", "", "--", "x"]).unwrap_err(),
+            "--name needs a session name"
+        );
+        assert_eq!(
+            run_args(&["--name", "n", "x"]).unwrap_err(),
+            "missing `--` before command"
+        );
+        let long = "a".repeat(129);
+        for bad in ["a b", "a.b", "a:b", "../x", long.as_str()] {
+            assert_eq!(
+                run_args(&["--name", bad, "--", "x"]).unwrap_err(),
+                format!(
+                    "invalid session name {bad:?}: use ASCII letters, digits, `-` and `_`, at most 128 bytes"
+                )
+            );
+        }
+        assert!(run_args(&["--name", &"a".repeat(128), "--", "x"]).is_ok());
+    }
+
+    #[test]
+    fn refuses_the_reserved_keeper_prefix() {
+        let reserved = |name: &str| {
+            format!(
+                "{name:?} starts with `_keeper-`, which is reserved for tmux server keeper sessions"
+            )
+        };
+        assert_eq!(
+            run_args(&["--name", "_keeper-1", "--", "x"]).unwrap_err(),
+            reserved("_keeper-1")
+        );
+        assert_eq!(
+            run_args(&["_keeper-1", "--", "x"]).unwrap_err(),
+            reserved("_keeper-1")
+        );
+        assert_eq!(
+            run_args(&["_keeper-", "--tag", "t", "--", "x"]).unwrap_err(),
+            reserved("_keeper-")
+        );
+        for allowed in ["_keeper", "keeper-1", "x_keeper-1", "_Keeper-1"] {
+            assert!(
+                run_args(&["--name", allowed, "--", "x"]).is_ok(),
+                "{allowed}"
+            );
+            assert!(run_args(&[allowed, "--", "x"]).is_ok(), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn keeps_tasks_named_like_run_options_without_a_name() {
+        let cli = run_args(&["--tag", "--", "true"]).unwrap();
+        assert_eq!((cli.task_name.as_str(), cli.exact), ("--tag", false));
+        let cli = run_args(&["--on-exit", "--tag", "t", "--", "true"]).unwrap();
+        assert_eq!((cli.task_name.as_str(), cli.exact), ("--on-exit", false));
+        assert_eq!(cli.tag, Some(OsString::from("t")));
+    }
+
+    #[test]
+    fn claiming_a_session_uses_it_verbatim_and_never_reuses_state() {
+        let root = test_dir("claim").join("state");
+        let paths = claim_runtime_paths_in(&root, "exact-1").unwrap();
+        assert_eq!(paths.session_name, "exact-1");
+        assert_eq!(paths.script_path, root.join("exact-1").join("run.sh"));
+        assert_eq!(paths.log_path, root.join("exact-1").join("output.log"));
+        assert_eq!(paths.meta_path, root.join("exact-1").join("meta.json"));
+        assert!(root.join("exact-1").is_dir());
+        fs::write(&paths.log_path, "kept").unwrap();
+
+        let err = claim_runtime_paths_in(&root, "exact-1").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&paths.log_path).unwrap(), "kept");
+
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
     fn test_dir(label: &str) -> PathBuf {

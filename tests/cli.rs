@@ -1924,3 +1924,157 @@ fn status_refuses_a_meta_json_that_does_not_describe_the_task() {
         assert!(stderr.contains("meta.json"), "{name}: {stderr}");
     }
 }
+
+#[test]
+fn a_name_is_the_session_name_verbatim() {
+    let fake = Scripted::new();
+
+    let start = fake.run("none", &["--tag", "t", "--name", "exact-1", "--", "true"]);
+    let stdout = String::from_utf8_lossy(&start.stdout);
+
+    assert_eq!(
+        start.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    assert_eq!(session_name_from(&start.stdout), "exact-1");
+    assert!(stdout.contains("show: tmux-run show 'exact-1'"), "{stdout}");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0], "has-session -t =exact-1");
+    assert!(
+        calls[1].starts_with("new-session -d -s exact-1 -c "),
+        "{calls:?}"
+    );
+    let dir = fake.state().join("exact-1");
+    assert_eq!(std::fs::read_to_string(dir.join("tag")).unwrap(), "t");
+    assert!(dir.join("output.log").is_file());
+    let meta = std::fs::read_to_string(dir.join("meta.json")).unwrap();
+    assert!(
+        meta.contains("\"session\":\"exact-1\",\"task\":\"exact-1\","),
+        "{meta}"
+    );
+}
+
+#[test]
+fn a_name_held_by_a_live_tmux_session_is_refused() {
+    let fake = Scripted::new();
+    std::fs::write(fake.dir.join("live"), "exact-2\n").unwrap();
+
+    let start = fake.run("live", &["--name", "exact-2", "--", "true"]);
+    let stderr = String::from_utf8_lossy(&start.stderr);
+
+    assert_eq!(start.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("error: session exact-2 is taken: a tmux session with that name exists"),
+        "{stderr}"
+    );
+    assert_eq!(fake.calls(), ["has-session -t =exact-2"]);
+    assert!(!fake.state().join("exact-2").exists());
+    assert!(start.stdout.is_empty());
+}
+
+#[test]
+fn a_name_held_by_existing_state_is_refused_and_the_state_kept() {
+    let fake = Scripted::new();
+    fake.task("exact-3", "earlier\n__DONE__:0\n", Some("old"));
+
+    let start = fake.run("none", &["--name", "exact-3", "--tag", "new", "--", "true"]);
+    let stderr = String::from_utf8_lossy(&start.stderr);
+
+    assert_eq!(start.status.code(), Some(2), "{stderr}");
+    let dir = fake.state().join("exact-3");
+    assert!(
+        stderr.contains(&format!(
+            "error: session exact-3 is taken: tmux-run state exists at {}",
+            dir.display()
+        )),
+        "{stderr}"
+    );
+    assert_eq!(fake.calls(), ["has-session -t =exact-3"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("output.log")).unwrap(),
+        "earlier\n__DONE__:0\n"
+    );
+    assert_eq!(std::fs::read_to_string(dir.join("tag")).unwrap(), "old");
+    assert!(!dir.join("run.sh").exists() && !dir.join("meta.json").exists());
+}
+
+#[test]
+fn a_reserved_keeper_name_is_refused_before_tmux_is_asked() {
+    let fake = Scripted::new();
+
+    let both: [&[&str]; 2] = [
+        &["--name", "_keeper-1", "--", "true"],
+        &["_keeper-1", "--tag", "t", "--", "true"],
+    ];
+    for args in both {
+        let start = fake.run("none", args);
+        let stderr = String::from_utf8_lossy(&start.stderr);
+        assert_eq!(start.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("reserved for tmux server keeper sessions"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    assert_eq!(dir_contents(&fake.state()), "empty");
+}
+
+#[test]
+fn a_name_never_takes_over_a_real_tmux_session() {
+    let _tmux_guard = TMUX_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(state_dir) = prepare_state_dir() else {
+        return;
+    };
+    let socket_dir = prepare_socket_dir();
+    let session = format!("cli-exact-{}", std::process::id());
+    let tmux = |args: &[&str]| {
+        Command::new("tmux")
+            .env("TMUX_TMPDIR", &socket_dir)
+            .args(args)
+            .output()
+            .expect("failed to run tmux")
+    };
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tmux-run"))
+            .env_remove("TMUX_RUN_TAG")
+            .env("TMUX_RUN_STATE_DIR", state_dir.join("state"))
+            .env("TMUX_TMPDIR", &socket_dir)
+            .args(args)
+            .output()
+            .expect("failed to run tmux-run")
+    };
+
+    let held = tmux(&["new-session", "-d", "-s", &session, "sleep 60"]);
+    assert!(held.status.success(), "{held:?}");
+    let refused = run(&["--name", &session, "--", "true"]);
+    let alive = tmux(&["has-session", "-t", &format!("={session}")]);
+    let _ = tmux(&["kill-server"]);
+
+    let free = run(&["--name", &session, "--", "bash", "-c", "exit 4"]);
+    let wait = run(&["wait", &session, "--timeout", "30"]);
+    let _ = tmux(&["kill-server"]);
+    let leftover = dir_contents(&state_dir);
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let _ = std::fs::remove_dir_all(&socket_dir);
+
+    assert_eq!(
+        refused.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(alive.status.success(), "the held session survives");
+    assert_eq!(
+        free.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&free.stderr)
+    );
+    assert_eq!(session_name_from(&free.stdout), session);
+    assert_eq!(wait.status.code(), Some(4), "{wait:?}; state: {leftover}");
+}
