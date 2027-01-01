@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/mhalder/tmux-run/compare/v0.7.0...v0.8.0) - 2027-01-01
+
+### Added
+
+- *(completions)* complete --name for tasks without a task name
+- add --name flag and reserve _keeper- session prefix
+
 ## [0.7.0](https://github.com/mhalder/tmux-run/compare/v0.6.1...v0.7.0) - 2026-12-15
 
 ### Added
