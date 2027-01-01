@@ -2032,8 +2032,11 @@ fn a_name_never_takes_over_a_real_tmux_session() {
     };
     let socket_dir = prepare_socket_dir();
     let session = format!("cli-exact-{}", std::process::id());
+    // `$TMUX` would point tmux at the enclosing server, which `kill-server`
+    // below would then kill: only `TMUX_TMPDIR` may pick the server.
     let tmux = |args: &[&str]| {
         Command::new("tmux")
+            .env_remove("TMUX")
             .env("TMUX_TMPDIR", &socket_dir)
             .args(args)
             .output()
@@ -2041,6 +2044,7 @@ fn a_name_never_takes_over_a_real_tmux_session() {
     };
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_tmux-run"))
+            .env_remove("TMUX")
             .env_remove("TMUX_RUN_TAG")
             .env("TMUX_RUN_STATE_DIR", state_dir.join("state"))
             .env("TMUX_TMPDIR", &socket_dir)
