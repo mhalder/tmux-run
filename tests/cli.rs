@@ -2057,7 +2057,14 @@ fn a_name_never_takes_over_a_real_tmux_session() {
     assert!(held.status.success(), "{held:?}");
     let refused = run(&["--name", &session, "--", "true"]);
     let alive = tmux(&["has-session", "-t", &format!("={session}")]);
-    let _ = tmux(&["kill-server"]);
+    // Free the name without shutting down the server: kill-server can return
+    // before the server exits, racing the next command on the same socket.
+    let renamed = tmux(&[
+        "rename-session",
+        "-t",
+        &format!("={session}"),
+        &format!("{session}-held"),
+    ]);
 
     let free = run(&["--name", &session, "--", "bash", "-c", "exit 4"]);
     let wait = run(&["wait", &session, "--timeout", "30"]);
@@ -2073,6 +2080,7 @@ fn a_name_never_takes_over_a_real_tmux_session() {
         String::from_utf8_lossy(&refused.stderr)
     );
     assert!(alive.status.success(), "the held session survives");
+    assert!(renamed.status.success(), "{renamed:?}");
     assert_eq!(
         free.status.code(),
         Some(0),

@@ -198,7 +198,10 @@ fn fish_still_completes_a_task_named_status() {
         return;
     }
     let has = |line: &str, word: &str| fish(line).contains(&word.to_string());
-    assert_eq!(fish("tmux-run status --on"), ["--on-exit"]);
+    // Before a launch option selects task mode, --json is also valid. Fish
+    // may fuzzy-match it against --on, so require the launch option without
+    // assuming that the shell returns only prefix matches.
+    assert!(has("tmux-run status --on", "--on-exit"));
     assert!(has("tmux-run status --tag x --", "--on-exit"));
     assert!(!has("tmux-run status --tag x --", "--json"));
     assert!(!has("tmux-run status --json --", "--on-exit"));
